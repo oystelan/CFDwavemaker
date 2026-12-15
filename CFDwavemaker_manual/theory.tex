@@ -16,6 +16,8 @@ where $A_n$ is the amplitude, $\mathbf{k}_n$ the horizontal wavenumber vector, $
 \end{equation}
 where $\mathbf{x}_0$ and $t_0$ are the reference point and time specified in the input file.
 
+With a uniform, depth-independent current $\mathbf{U}$ (keyword \texttt{current}) the phase becomes $\Phi_n = \mathbf{k}_n \cdot (\mathbf{x} - \mathbf{x}_0) - (\sigma_n + \mathbf{k}_n\cdot\mathbf{U})(t - t_0) + \varphi_n$, where $\sigma_n$ is the intrinsic frequency of the unchanged dispersion relation $\sigma_n^2 = g k_n \tanh(k_n h)$. This is the Galilean transformation $\mathbf{x} \to \mathbf{x} - \mathbf{U}(t - t_0)$ of the still-water solution, so every expression below, the second-order interaction coefficients included, holds unchanged with $\omega_n$ read as $\sigma_n$, and $\mathbf{U}$ is added to the horizontal velocity. The dynamic pressure is invariant up to the constant $\rho |\mathbf{U}|^2/2$.
+
 The first-order velocity and dynamic pressure are:
 \begin{align}
     u_n^{(1)} &= \frac{g k_n}{\omega_n} A_n\, \mathrm{Ch}_n \cos\theta_n \cos\Phi_n, \\

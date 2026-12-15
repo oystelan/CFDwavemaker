@@ -11,6 +11,7 @@ CFDwavemaker currently support the following wave theories. Which branch of wave
     \item \textbf{swd} -  Spectral-Wave-Data file (swd)
     \item \textbf{vtk} - VTK library is another external library which is supported by most CFD programs. By building and linking this with CFDwavemaker, kinematics can be imported from any program capable of writing vtk files.
     \item \textbf{slope} - Initialise with water at rest with a given slope
+    \item \textbf{none} - No waves, the wave kinematics are identically zero. For current-only runs together with \texttt{[current data]} (Section~\ref{sec:currentdata}); a \texttt{[seabed]} section may be added for the geometry
 \end{enumerate}
 
 To chose one of the above use the following code word
@@ -41,7 +42,7 @@ Some data are mandatory for all wave types. These parameters are specified under
 \endlastfoot
 depth&Water depth used to generate wave height & No\\
 mtheta&(mean) wave direction. In case of long-crested unidirectional waves, this input prepresents the wave direction, while for short-crested waves, this represents the mean wave direction. Value is given in degrees where a value of 0 corresponds to wave propagating along the x-axis in the positive direction. Note: when the components form a 2D wave-vector lattice (\texttt{equal\_dk 1} with directional spreading, as written by WaveForge), the lattice defines the wave directions absolutely and \texttt{mtheta} is ignored with a warning --- the mean direction is folded into the component directions by the generator.&Yes(0)\\
-swl&Still water level. default value = 0.&No\\
+swl&Still water level [m] in the solver's vertical coordinate. It is the datum of every wave type (v3.8.4): the calm surface lies at $z = \texttt{swl}$, the bed at $z = \texttt{swl} - \texttt{depth}$ (what \texttt{wave\_Seabed} returns and where the below-mudline clamp acts), \texttt{wave\_SurfElev} returns \texttt{swl} plus the wave elevation, and the kinematics and pressures at a point $z$ are those of the same wave field at $z - \texttt{swl}$. \texttt{wave\_DynPres} is $p_{\mathrm{tot}} + \rho g (z - \texttt{swl})$, the total pressure less the hydrostatic part from the still water level, and \texttt{wave\_nhPres} is $p_{\mathrm{tot}} - \rho g (\eta - z)$. The level is never ramped, only the wave part is. Default value = 0.&No\\
 normalize&Normalize the wave by dividing the spectral values by the spectral 0th moment. This is useful to produce focused irregular waves. Default value = 0 (False)&No\\
 gravity&gravity, which by default is set to 9.81 m/s\textsuperscript{2}&yes(9.81)\\
 amplify&Gain factor applied to all wave amplitudes. Useful for scaling the wave field up or down.&yes(1.0)\\
@@ -103,6 +104,8 @@ y  0.0
 \subsection{[ramps]}
 Ramps can sometimes be useful to avoid transient behaviour for example in at startup, or when specifying wave kinematics in corners of a domain. Ramps are specified in time and space (x and y plane only) by calling the keyword [ramps] followed by the ramp input. The ramp may be omitted all together, in which case no ramp of any kind is used.
 
+Two parts are ramped (v3.8.2): the \emph{waves} and the \emph{current}. The current is the \texttt{[current data]} field and the uniform Doppler current of \texttt{current} under \texttt{[wave input irregular]}; its level is never ramped. The plain \texttt{time\_rampup} and \texttt{time\_rampdown} apply to both parts, the \texttt{\_wave} and \texttt{\_current} forms override them for one part, so a single keyword ramps everything and a staged start is two keywords: \texttt{time\_rampup\_current 0 20} with \texttt{time\_rampup\_wave 150 180} starts the current and switches the waves on later, the reverse pair starts the waves and brings the current in gradually. The spatial ramps act on the waves only. Before the start of its time ramp a part is served as exactly zero without being evaluated, and on the lsgrid path the stored time window is not advanced until the wave start is one grid step away, then jumped there, so the slices that would only have been multiplied by zero are never filled.
+
 {\renewcommand{\arraystretch}{1.5}%
 \begin{xltabular}{\textwidth}{@{}lXl@{}}
 \toprule
@@ -120,6 +123,8 @@ Ramps can sometimes be useful to avoid transient behaviour for example in at sta
 \endlastfoot
 time\_rampup&Adds a time rampup. Two values follow: the starttime and end time of the ramp. The function starts at a value of 0.0 at t <= starttime, and increases linearly towards a value of 1.0 at t >= endtime. Omit the keyword to disable.& disabled\\
 time\_rampdown&Adds a time rampdown. Two values follow: the starttime and end time of the ramp. The function starts with a value of 1.0 at time <= starttime, and linearly goes towards 0.0 at endtime. Omit the keyword to disable.&disabled\\
+time\_rampup\_wave, time\_rampdown\_wave&As \texttt{time\_rampup} / \texttt{time\_rampdown} for the waves only (v3.8.2). Replaces the plain keyword for the wave part when both are given.&disabled\\
+time\_rampup\_current, time\_rampdown\_current&As \texttt{time\_rampup} / \texttt{time\_rampdown} for the current only (v3.8.2): the \texttt{[current data]} velocity (not its level) and the uniform Doppler current. Replaces the plain keyword for the current part when both are given. The Doppler phase advance follows the ramped current, see \texttt{dispersion} under \texttt{[current data]}.&disabled\\
 x\_rampup&Adds a rampup in x-direction. Two values follow: the start position and end position of the ramp. The function starts at a value of 0.0 at x <= startpos, and increases linearly towards a value of 1.0 at x >= endpos. Omit the keyword to disable.&disabled\\
 x\_rampdown&Adds a rampdown in x-direction. Two values follow: the start position and end position of the ramp. The function starts with a value of 1.0 at x <= startpos, and linearly goes towards 0.0 at endpos. Omit the keyword to disable.&disabled\\
 y\_rampup&same description as x\_rampup, only for y-direction&disabled\\
@@ -132,6 +137,12 @@ time_rampup  0.0000  3.0
 # rampname startpos endpos
 x_rampup  -11.0000  -10.0
 x_rampdown  11.0000  12.0
+\end{lstlisting}
+A staged start with a \texttt{[current data]} current, current first and waves from 150 s,
+\begin{lstlisting}[]
+[ramps]
+time_rampup_current  0.0  20.0
+time_rampup_wave   150.0 180.0
 \end{lstlisting}
 
 
@@ -158,10 +169,13 @@ You may occasionally want to use linear wave theory. In such an event, you shoul
 If you wish to use exponential extrapolation instead of a constant, you can set the parameter to 0. & 2 \\
 
 vertical\_theory& Vertical structure used for the second-order kinematics. The default (\texttt{sharma}, or omitting the keyword) uses the conventional Sharma \& Dean profile with Taylor extrapolation of the kinematics above the SWL. Setting \texttt{vertical\_theory smit} selects the boundary-fitted $s$-coordinate (``sigma'') formulation of Smit et al.\ (2017): the vertical profile follows the instantaneous free surface rather than being extrapolated, which is better behaved for steep crests. The implementation was corrected and validated in v3.2.0 (third-order convergence against Sharma \& Dean below the trough and surface-BC closure for mono, bichromatic, crossing and irregular seas; see Section~\ref{app:eq9_correction} for the corrections applied to the published equations). With \texttt{equal\_dk 1} the keyword may be omitted entirely: an equal-dk lattice is the sigma-FFT case and the FFT fills the grid with the smit sigma-transform, so \texttt{smit} is defaulted there (stating \texttt{sharma} explicitly still overrides, which disables the FFT fast path). \texttt{smit} is the recommended choice together with \texttt{[lsgrid]}, where it matches the sigma-layer grid and enables the FFT fast fill for equal-dk lattices; it is ignored when a \texttt{[seabed]} section is present (the slope-corrected theory applies).& sharma \\
+current& Uniform, depth-independent current vector $\mathbf{U} = (U_x, U_y)$ [m/s] in the domain frame (v3.8.1), two values. A uniform current is a Galilean transformation of the second-order problem: in the frame moving with $\mathbf{U}$ the theory is unchanged, and the laboratory-frame field follows by evaluating at $\mathbf{x} - \mathbf{U}(t - t_0)$, with $t_0$ the reference time, so a group focused at the reference point and time stays focused there. In the component phase this is the Doppler shift $\omega_n = \sigma_n + \mathbf{k}_n\cdot\mathbf{U}$, where the intrinsic frequency $\sigma_n$ obeys the unchanged dispersion relation $\sigma_n^2 = g k_n \tanh(k_n h)$; every amplitude factor and interaction coefficient keeps its intrinsic argument, the wavenumber lattice is untouched and the sigma-FFT fill carries over unchanged (only the temporal phasor changes). $\mathbf{U}$ is added to \texttt{wave\_VeloX/Y}, ramped with the \emph{current} ramp of \texttt{[ramps]} (v3.8.2; the Galilean displacement then follows the ramped current, $\mathbf{X}(t) = \int_{t_0}^{t} r(\tau)\mathbf{U}\,d\tau$ in the phase, with the wavenumbers fixed at the unramped $\mathbf{U}$), and is reported by \texttt{wave\_CurrentActive/U/V/Mean} and \texttt{wave\_DopplerCurrent}; \texttt{wave\_VeloZ} and the pressures are unchanged (the pressure is Galilean invariant up to the constant $\rho|\mathbf{U}|^2/2$, which is not wave induced and not returned). Not allowed together with \texttt{[seabed]} kinematics (the Doppler-shifted wavenumber would vary along the ray), nor together with \texttt{dispersion mean} under \texttt{[current data]}, which sets the same current from the ocean-model data. A depth-varying (sheared) current is outside this theory. Verified in \texttt{tests/t012\_uniform\_current} (Galilean invariance to round-off in both vertical theories, FFT fill against direct evaluation, $\varepsilon$-scaling slope 3, blocking refused).& no (0 0) \\
+current\_omega& How the \textbf{omega} column is read when \texttt{current} is given: \texttt{absolute} (default) means the frequency a fixed observer measures, as a buoy spectrum does, and the wavenumber of every component is solved from the Doppler-shifted relation $(\omega - \mathbf{k}\cdot\mathbf{U})^2 = g k \tanh(kh)$ on the branch with positive intrinsic frequency (an opposing current faster than the group velocity has no such branch, wave blocking, and is refused at initialization). \texttt{intrinsic} reads the column as $\sigma_n$ in the moving frame and keeps the still-water solve. Irrelevant for \texttt{equal\_dk 1}, where k is the primary column and $\sigma_n$ follows from it.& absolute \\
 
 bandwidth&control the bandwidth of which frequencies that are allowed to interact in the second-order sum and difference terms. For wide band spectra this is recommended. default value is “off”, which implies that all frequencies are allowed to interact in second-order terms. Alternatively bandwidth=auto can be used and CFDwavemaker will approximate a reasonable bandwidth for you from the spectral moments, i.e bandwidth``=0.7*m0/m1. The third alternative is to specify a value given in rad/s.&Yes(auto)\\
 
 cutoff&High-frequency cut-off for the second-order sum and difference interactions. Frequencies above this value will not contribute to second-order terms. Units in rad/s.&Yes(100000)\\
+sum\_interaction\_limit&Limit on the Sharma--Dean \emph{cross} sum interactions, $k_i + k_m \le k_{\lim}$ (v3.8.2). \texttt{auto}: $k_{\lim}$ is the largest wavenumber of the component set, the rule for wide-banded spectra with fat spectral tails, applied alike by the pointwise kinematics, the lsgrid fill and the sloping-seabed path. \texttt{off}: every pair, which a narrow or bichromatic set needs (its sum harmonic \emph{is} the second-order field; the default would drop it on the Sharma--Dean path while the smit path keeps every pair). A number: that wavenumber [rad/m]. Each component's own second harmonic is always kept.&Yes(auto)\\
 
 
 individual\_ramp & If set to True, an additional three columns must be specified when giving the frequency component below. The three columns are ramp length, ramp start-up time, and duration. This gives full flexibility in switching on and off of single-frequency components at specific times. By default, all frequency components are turned on and will not be ramped in unless specified with this option & False \\
@@ -432,7 +446,9 @@ Since potential wave theory is invalid (and numerically explosive) as $h\rightar
 
 When a \texttt{[seabed]} section is present, the \texttt{depth} keyword under \texttt{[general input data]} must \emph{not} be given (the water depth is defined by the seabed surface everywhere; an error is raised otherwise). \texttt{[seabed]} may be combined with \texttt{[lsgrid]}: the grid layers then follow the local depth (per-column sigma mapping) and the grid is filled from the slope-corrected kinematics. The sigma-FFT fast path and the periodic domain lock are disabled with variable bathymetry (they assume uniform depth and spatial periodicity); the grid is filled pointwise.
 
-The second-order contribution is retained with variable bathymetry: the Sharma--Dean interaction coefficients are evaluated at the \emph{local} depth $h(x,y)$ with local wavenumbers (the slope correction itself is applied at first order only, where most of the wave energy resides). The interaction limit on sum interactions ($k_i + k_m \le k_{\max}$, required for wide-banded spectra with fat spectral tails) is applied to \emph{cross} interactions; the \emph{diagonal} self-interaction (each component's own Stokes second harmonic, which is bounded and physical) is kept in both the elevation and the kinematics so the exported surface and the kinematics are mutually consistent. Note that \texttt{[seabed]} is supported for irregular waves only (direct evaluation or lsgrid).
+The second-order contribution is retained with variable bathymetry: the Sharma--Dean interaction coefficients are evaluated at the \emph{local} depth $h(x,y)$ with local wavenumbers (the slope correction itself is applied at first order only, where most of the wave energy resides). The interaction limit on sum interactions ($k_i + k_m \le k_{\max}$, required for wide-banded spectra with fat spectral tails) is applied to \emph{cross} interactions; the \emph{diagonal} self-interaction (each component's own Stokes second harmonic, which is bounded and physical) is kept in both the elevation and the kinematics so the exported surface and the kinematics are mutually consistent. A \texttt{[seabed]} section is accepted with every wave type, but only the irregular kinematics (direct evaluation or lsgrid) can use the surface for the wave field itself. With any other wave type (\texttt{regular}, \texttt{piston}, \texttt{swd}, \texttt{vtk}, \texttt{none}) the surface is loaded as geometry only: it is served to a linked solver through \texttt{wave\_Seabed*()} and \texttt{wave\_LocalDepth()} and used as the local depth by \texttt{[current data]}, while the wave kinematics assume the constant \texttt{depth} of \texttt{[general input data]}. If \texttt{kinematics 1} is given with such a wave type a warning is printed and the flag is switched off; if no \texttt{depth} is given the seabed depth at the wave reference point is used.
+
+Large meshes under MPI. A linked solver can call \texttt{wave\_SetSeabedCrop(xmin, xmax, ymin, ymax)} before \texttt{wave\_Initialize()} with the region each process will query (its subdomain plus a few cells). Only the triangles inside that box, widened by the \texttt{crop\_margin} keyword (default 50~m, which should exceed the largest triangle edge so the vertex normals along the box edge are complete), are then held on that process. Rank 0 parses the file once and sends every rank its subset, so the memory per rank scales with the subdomain rather than with the file. \texttt{wave\_SeabedBounds()} keeps reporting the footprint of the whole mesh, and a query outside the crop box prints a warning. The crop applies in geometry-only mode only; with \texttt{kinematics 1} it is ignored with a notice, since the lsgrid fill is distributed over the ranks by column and needs the whole surface everywhere.
 
 Independent of \texttt{[seabed]}: the wavenumber column of the component table is always recomputed from $\omega$ through the dispersion relation at the reference depth (the column is overspecified); a warning is issued if the file values disagree by more than 0.1\,\%, which usually means the file was generated for a different water depth.
 
@@ -463,6 +479,118 @@ Example:
 file bathymetry.stl
 zshift 0.
 min_depth 5.0
+\end{lstlisting}
+
+\subsection{[current data]}\label{sec:currentdata}
+Optional section (v3.8.0) that adds a \textbf{slowly varying current and water level} from an ocean-model netCDF file to the wave kinematics. The intended source is the met.no NorKyst-800m hourly archive in its ZDEPTHS form (fixed depth levels), fetched as a small spatial subset with the tool in \texttt{tools/norkyst800/} (\texttt{fetch\_norkyst800.py}), but any CF-style file with the layout below is read:
+\begin{lstlisting}[numbers=none]
+time(time)                     "<unit> since <date>"  (seconds, minutes, hours or days)
+depth(depth)                   positive down [m], top level at 0 m
+lon(Y,X), lat(Y,X)             WGS84 degrees (1D lon(X)/lat(Y) also accepted)
+h(Y,X)                         bottom depth [m], optional
+zeta(time,Y,X)                 level [m], optional
+u_eastward(time,depth,Y,X)     true-east velocity component [m/s]
+v_northward(time,depth,Y,X)    true-north velocity component [m/s]
+\end{lstlisting}
+Land and below-seabed cells carry \texttt{\_FillValue}. CF packing (\texttt{scale\_factor}, \texttt{add\_offset}) is honoured, with the fill value tested on the packed number before unpacking; NorKyst writes \texttt{zeta} as packed shorts and, in its v3 product, the velocities as well. There is no land-mask variable in the source and \texttt{h} is 5 or 10\,m on land, so land is derived from the fill values of the velocity at the surface (a \texttt{mask} variable written by the fetch tool is used for \texttt{h} when present). All grid parameters are taken from the file, nothing is hard-coded, so the two 800\,m grids (v2 and v3) are both read.
+
+When the section is present, \texttt{wave\_VeloX}, \texttt{wave\_VeloY} and \texttt{wave\_SurfElev} return wave \emph{plus} current \emph{plus} level for \emph{every} wave type, including the lsgrid-served types (the current is added at the API level, the stored wave field stays pure). \texttt{wave\_VeloZ}, \texttt{wave\_nhPres} and \texttt{wave\_DynPres} are unchanged. The current alone is available through the API described at the end of this subsection. A current-only case uses \texttt{[wave type] none} together with \texttt{[general input data]} (the \texttt{depth} keyword is required, or a \texttt{[seabed]} section) and \texttt{[current data]}. By default the current is simply superposed on the still-water wave field. With \texttt{dispersion mean} the irregular components are in addition Doppler shifted with the \emph{boundary-mean} surface current, exactly as for the \texttt{current} keyword of \texttt{[wave input irregular]} (Galilean transformation, see there); the full ocean-model current is still the one added to the kinematics, so the mean is not added twice. The boundary mean is the surface current averaged along the sides of the lsgrid box that the grid serves (\texttt{border\_left} etc., all four sides when none is named), the current the waves meet where they enter the domain (v3.8.2; v3.8.1 used the area mean). Its unramped value at the wave reference time fixes the wavenumbers of an absolute-frequency input; its ramped, time-varying value enters the phase advance as the moving-frame displacement $\mathbf{X}(t) = \int_{t_{\mathrm{ref}}}^{t}\mathbf{U}(\tau)\,d\tau$ (a table over the file coverage, built at initialization), so a tidal variation of the mean or a current ramp changes the absolute period of the waves at a fixed point while the wavenumber lattice stays fixed. The spatial variation of the current over the footprint stays a superposition; the vertical shear is not seen by the Doppler shift (surface value).
+
+\paragraph{Coordinates.} The domain frame is UTM easting/northing of the given zone, shifted and optionally rotated: $x = (E - \texttt{x\_shift})\cos r + (N - \texttt{y\_shift})\sin r$, $y = -(E - \texttt{x\_shift})\sin r + (N - \texttt{y\_shift})\cos r$ with $r$ the \texttt{rotation} angle (domain $x$-axis measured from grid east, counter-clockwise). Every source node is mapped lon/lat $\rightarrow$ UTM with the standard forward series (no proj dependency, millimetre accuracy), the CF \texttt{grid\_mapping} of the file is only reported. Queries are located on the resulting curvilinear node set (affine start guess plus a Newton inverse-bilinear step in the containing cell) and interpolated bilinearly. The velocity components in the file are \emph{true} east/north, whereas UTM grid north differs from true north by the meridian convergence $\gamma = (\lambda - \lambda_0)\sin\varphi$ ($\lambda_0$ the central meridian of the zone, about $-4^\circ$ at Svenner and $-9^\circ$ on the Vestland coast in zone 33). The reader applies this rotation itself, $u_g = u\cos\gamma - v\sin\gamma$, $v_g = u\sin\gamma + v\cos\gamma$, before the \texttt{rotation} keyword, so \texttt{rotation} describes the domain axes relative to UTM grid east only. The convergence at the footprint centre is printed in the startup report.
+
+\paragraph{Interpolation and fill rules.}
+\begin{itemize}
+    \item Horizontal: bilinear within the source cell. Fill neighbours are skipped per level and the weights are renormalised over the wet corners. When no corner is wet at the surface (land, or a point outside the file footprint) \texttt{horizontal\_fill} decides: \texttt{zero} returns 0, \texttt{nearest} serves the nearest wet column, \texttt{extrapolate} fits a least-squares plane through the three nearest wet columns (two: linear along their connecting line, one: that column). The level \texttt{zeta} always uses \texttt{nearest}.
+    \item Vertical: linear between levels. A level that is fill at all corners of an otherwise wet column lies below the local seabed, and each column has its own number of valid levels; \texttt{vertical\_fill nearest} holds the deepest \emph{valid} level there (and the top level above it), \texttt{zero} returns 0. Isolated fill levels inside a column are bridged linearly. $z$ is measured from the still water level, negative downwards, so $z = -\texttt{depth}$; below the solver's own bed the same clamp as for the wave kinematics applies.
+    \item Time: linear between the two slices that bracket the simulation time. Only these two slices are held in memory; they are swapped inside the serial update hook \texttt{wave\_force\_update(t)} (with a guarded fallback for hosts that never call it), so the per-point queries are read-only and safe from OpenMP threads. Under MPI every rank reads the small file itself. \texttt{time\_t0} maps simulation $t=0$ onto the file axis; a start before the first slice or a run past the last one is refused with a message saying which end is missing and by how much.
+    \item \texttt{preserve transport} scales the velocity by $h_{\mathrm{source}}/h_{\mathrm{local}}$, where $h_{\mathrm{local}}$ is the \texttt{[seabed]} depth when one is loaded and the constant \texttt{depth} of \texttt{[general input data]} otherwise, so the depth-integrated flux of the source model is carried into a domain with a different bathymetry. Requires the \texttt{h} variable.
+    \item The velocity is ramped by the \emph{current} ramp of the \texttt{[ramps]} section (\texttt{time\_rampup\_current}, or the plain \texttt{time\_rampup}); the level is never ramped. Before the ramp start the velocity is exactly zero and no lookup is made. (The former \texttt{ramp} keyword of this section is refused with a message pointing to the new one.)
+\end{itemize}
+
+\paragraph{Startup report.} Rank 0 prints the file, the grid mapping found, the time coverage of the file and of the run, the meridian convergence, the footprint used for the mean (the lsgrid bounds when set, else the file footprint), the mean surface current and level at $t=0$, and how many of the four footprint corners fall on land or outside the file.
+
+\paragraph{API.} Added to \texttt{CFDwavemaker.h} (all return 0 when no section is loaded):
+\begin{lstlisting}[numbers=none]
+int    wave_CurrentActive(void);
+double wave_CurrentU(double x, double y, double z, double t);  /* domain frame, ramped */
+double wave_CurrentV(double x, double y, double z, double t);
+double wave_CurrentElev(double x, double y, double t);         /* zeta + level_shift, not ramped */
+int    wave_CurrentMean(double t, double *U, double *V);      /* footprint-mean surface current */
+/* wave part alone (3.8.2): wave_VeloX == wave_WaveVeloX + wave_CurrentU exactly */
+double wave_WaveVeloX(double x, double y, double z, double t);
+double wave_WaveVeloY(double x, double y, double z, double t);
+double wave_WaveSurfElev(double x, double y, double t);
+/* the Doppler current in use at time t (ramped; boundary mean with 'dispersion
+   mean', the 'current' vector otherwise), 1 when one is in use (3.8.2) */
+int    wave_DopplerCurrent(double t, double *U, double *V);
+double wave_CurrentRamp(double t);     /* the [ramps] current ramp factor, 1 without one */
+\end{lstlisting}
+The wave-only accessors (v3.8.2) return the wave field without the current
+and level of this section and without the uniform Doppler current of
+\texttt{[wave input irregular]}; with \texttt{dispersion mean} the wave part
+is still the Doppler-shifted one. They are for callers that compose the two
+parts themselves, for instance a boundary that carries the current on every
+open side but generates the waves on some sides only (the multilayer
+solver's \texttt{[BOUNDARIES]} second word, \texttt{gabc} or \texttt{none}
+after the wave treatment). Both parts are ramped from the \texttt{[ramps]}
+section: the plain \texttt{time\_rampup} ramps both, \texttt{time\_rampup\_current}
+and \texttt{time\_rampup\_wave} one each, so a staged start in either order
+(current first, waves later, or the reverse) is two keywords.
+
+\paragraph{Build.} The reader needs libnetcdf and is enabled by \texttt{NETCDF\_enable=1} in \texttt{make\_openmp.mk} and \texttt{make\_mpi.mk} (the default; \texttt{nc-config --cflags --libs} shows the paths). A library built with \texttt{NETCDF\_enable=0} still parses the section and then refuses it with the message \emph{recompile with NETCDF\_enable=1}. Clients linking the \emph{static} library must add \texttt{-lnetcdf} to their link line.
+
+{\renewcommand{\arraystretch}{1.5}%
+\begin{xltabular}{\textwidth}{@{}lXl@{}}
+\toprule
+\multicolumn{1}{l}{Variable}&\multicolumn{1}{l}{Description}&\multicolumn{1}{l}{Default}\\
+\midrule
+\endfirsthead
+\toprule
+\multicolumn{1}{l}{Variable}&\multicolumn{1}{l}{Description}&\multicolumn{1}{l}{Default}\\
+\midrule
+\endhead
+\midrule
+\multicolumn{3}{r@{}}{\footnotesize\itshape continued on next page}\\
+\endfoot
+\bottomrule
+\endlastfoot
+filename&Path to the netCDF file&no\\
+time\_t0&UTC date of simulation $t=0$ as \texttt{yyyymmddHHMMSS}&no\\
+utm\_zone&UTM zone of the domain frame (1 to 60); the file's lon/lat are projected into it&no\\
+x\_shift&Easting of the domain origin [m], $x = E - \texttt{x\_shift}$ (before the rotation)&yes (0)\\
+y\_shift&Northing of the domain origin [m], $y = N - \texttt{y\_shift}$&yes (0)\\
+rotation&Angle of the domain $x$-axis from UTM grid east [degrees, counter-clockwise]&yes (0)\\
+level\_shift&Added to \texttt{zeta} [m] (datum correction)&yes (0)\\
+use\_level&1 uses \texttt{zeta}; 0 ignores it (current only, \texttt{wave\_CurrentElev} returns 0)&yes (1)\\
+horizontal\_fill&\texttt{zero}, \texttt{nearest} or \texttt{extrapolate}: value outside wet cells&yes (nearest)\\
+vertical\_fill&\texttt{zero} or \texttt{nearest}: value below the deepest valid level and above the top level&yes (nearest)\\
+preserve&\texttt{velocity} or \texttt{transport} (velocity scaled by $h_{\mathrm{source}}/h_{\mathrm{local}}$)&yes (velocity)\\
+dispersion&\texttt{none} or \texttt{mean}: Doppler shift of the irregular wave components by the boundary-mean surface current (wavenumbers from its unramped value at the reference time, phase advance from its ramped, time-varying value; v3.8.2, see \texttt{current} under \texttt{[wave input irregular]} and the text above). Not together with that keyword&yes (none)\\
+var\_u&Name of the eastward velocity variable&yes (u\_eastward)\\
+var\_v&Name of the northward velocity variable&yes (v\_northward)\\
+var\_zeta&Name of the level variable&yes (zeta)\\
+var\_depth&Name of the depth-level variable&yes (depth)\\
+var\_h&Name of the bottom-depth variable&yes (h)\\
+\end{xltabular}}
+Example (current-only run on the Svenner area, UTM zone 33):
+\begin{lstlisting}[]
+[wave type]
+none
+
+[general input data]
+depth 60.
+
+[current data]
+filename          norkyst800_svenner.nc
+time_t0           20250915060000
+utm_zone          33
+x_shift           216000.
+y_shift           6548000.
+rotation          0.
+ramp              600.
+horizontal_fill   nearest
+vertical_fill     nearest
+preserve          velocity
 \end{lstlisting}
 
 \subsection{[lsgrid]}
