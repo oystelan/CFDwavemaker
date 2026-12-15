@@ -24,6 +24,29 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, 'probe')
+SRC = os.path.normpath(os.path.join(HERE, '..', '..', 'src'))
+LIB = os.path.normpath(os.path.join(HERE, '..', '..', 'builds', 'linux64',
+                                    'libCFDwavemaker_openmp.a'))
+
+
+def build_probe():
+    """Always rebuild the probe against the current library: a stale probe
+    silently tests an old library (the ramp check was first 'failing' for
+    that reason)."""
+    cmd = ['g++', '-std=c++11', '-O2', '-fopenmp', os.path.join(HERE, 'probe.cpp'),
+           '-I' + SRC, LIB, '-lgfortran', '-lnetcdf', '-o', PROBE]
+    with open(os.path.join(HERE, 'probe_build.log'), 'w') as log:
+        log.write(' '.join(cmd) + '\n')
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        log.write(r.stdout + r.stderr)
+        if r.returncode != 0:
+            cmd2 = cmd[:-2] + ['-lfftw3', '-o', PROBE]
+            log.write('\nretry: ' + ' '.join(cmd2) + '\n')
+            r = subprocess.run(cmd2, capture_output=True, text=True)
+            log.write(r.stdout + r.stderr)
+    if r.returncode != 0:
+        print(r.stderr[-3000:])
+        raise RuntimeError('probe build failed (see probe_build.log)')
 
 GENERAL = """[general input data]
 depth 50.0
@@ -92,6 +115,7 @@ def run_case(sections, expect_fail=False):
 
 def main():
     nfail = 0
+    build_probe()
 
     # ---- 1. irregular + lsgrid: all 120 section orders ----
     base = [WAVETYPE, GENERAL, REFPOINT, RAMPS, IRREGULAR, LSGRID]
@@ -188,6 +212,20 @@ ndir 0
     ok = rc != 0 and 'stretch_beta' in out
     print('[8] malformed stretch_beta value is a hard error: '
           + ('OK' if ok else f'FAIL (exit {rc})'))
+    nfail += (not ok)
+
+    # ---- 9. zero-length / reversed ramps are hard errors (0/0 -> NaN) ----
+    rc, out = run_case([WAVETYPE, GENERAL, REFPOINT,
+                        RAMPS.replace('time_rampup 0 8.0', 'time_rampup 0 0'),
+                        IRREGULAR, LSGRID], expect_fail=True)
+    ok1 = rc != 0 and 'time_rampup' in out and 'end > start' in out
+    rc, out = run_case([WAVETYPE, GENERAL, REFPOINT,
+                        RAMPS.replace('time_rampup 0 8.0', 'time_rampup 8.0 0'),
+                        IRREGULAR, LSGRID], expect_fail=True)
+    ok2 = rc != 0 and 'time_rampup' in out and 'before start' in out
+    ok = ok1 and ok2
+    print('[9] zero-length and reversed time_rampup are hard errors: '
+          + ('OK' if ok else f'FAIL (zero {ok1}, reversed {ok2})'))
     nfail += (not ok)
 
     print('all reader tests passed' if nfail == 0

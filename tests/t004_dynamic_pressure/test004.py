@@ -64,7 +64,7 @@ def wave_VeloX(mydll,t,x,y,z):
     return aa(c_double(x),c_double(y),c_double(z),c_double(t))
 
 def wave_DynPres(mydll,t,x,y,z):
-    aa = mydll.wave_VeloX
+    aa = mydll.wave_DynPres
     aa.restype = c_double
     aa.argtypes = [c_double,c_double,c_double,c_double]
     return aa(c_double(x),c_double(y),c_double(z),c_double(t))
