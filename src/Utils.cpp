@@ -38,7 +38,45 @@ bool comp(double a, double b)
 	return (a < b);
 }
 
-// Todo: implement ramps
+/* The plain keywords apply to both parts; a per-part keyword replaces the
+   plain one for that part only. */
+void Ramp::resolve() {
+	ramp_init_time_up = wave_up_given || plain_up;
+	if (wave_up_given) { time_rampup_start = wave_up_start; time_rampup_end = wave_up_end; }
+	else if (plain_up) { time_rampup_start = plain_up_start; time_rampup_end = plain_up_end; }
+	ramp_init_time_down = wave_down_given || plain_down;
+	if (wave_down_given) { time_rampdown_start = wave_down_start; time_rampdown_end = wave_down_end; }
+	else if (plain_down) { time_rampdown_start = plain_down_start; time_rampdown_end = plain_down_end; }
+
+	cur_time_up = cur_up_given || plain_up;
+	if (cur_up_given) { cur_rampup_start = cur_up_start; cur_rampup_end = cur_up_end; }
+	else if (plain_up) { cur_rampup_start = plain_up_start; cur_rampup_end = plain_up_end; }
+	cur_time_down = cur_down_given || plain_down;
+	if (cur_down_given) { cur_rampdown_start = cur_down_start; cur_rampdown_end = cur_down_end; }
+	else if (plain_down) { cur_rampdown_start = plain_down_start; cur_rampdown_end = plain_down_end; }
+}
+
+double Ramp::ramp_current(double t) const {
+	if (!ramp_init) return 1.0;
+	double r = 1.0;
+	if (cur_time_up)
+		r = std::min(r, std::max(std::min((t - cur_rampup_start) / (cur_rampup_end - cur_rampup_start), 1.), 0.));
+	if (cur_time_down)
+		r = std::min(r, std::max(std::min(1. - (t - cur_rampdown_start) / (cur_rampdown_end - cur_rampdown_start), 1.), 0.));
+	return r;
+}
+
+std::vector<double> Ramp::current_breakpoints() const {
+	std::vector<double> b;
+	if (!ramp_init) return b;
+	if (cur_time_up) { b.push_back(cur_rampup_start); b.push_back(cur_rampup_end); }
+	if (cur_time_down) { b.push_back(cur_rampdown_start); b.push_back(cur_rampdown_end); }
+	std::sort(b.begin(), b.end());
+	b.erase(std::unique(b.begin(), b.end()), b.end());
+	return b;
+}
+
+// Wave ramp: time ramps and spatial ramps
 double Ramp::ramp(double t, double x, double y) {
 	if (ramp_init) {
 		double ramps[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};

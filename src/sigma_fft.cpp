@@ -146,7 +146,10 @@ bool SigmaFFTFill::probe(Irregular& irr, double swl, bool& twodim_out,
                          int& jxmax_out, int& jymax_out)
 {
 	if (!irr.equal_dk || irr.vertical_theory != 1) return false;
-	if (std::abs(swl) > 1e-12) return false;
+	// swl is not a restriction (v3.8.4): the fill works in the sigma
+	// coordinate, which is referred to the still water level, and the
+	// lsgrid adds swl to the stored elevation. Verified in tests/t013.
+	(void)swl;
 
 	const int N = irr.nfreq * irr.ndir;
 	if ((int)irr.cth_cache.size() != N) irr.rebuild_second_order_cache();
@@ -264,6 +267,7 @@ bool SigmaFFTFill::setup(Irregular& irr, double dxg, double dyg,
 	Sh1.assign(nl, std::vector<double>(N));
 	ChB.assign(nl, std::vector<double>(npts(), 0.0));
 	ShB.assign(nl, std::vector<double>(npts(), 0.0));
+	kdB.assign(npts(), 0.0);
 	for (int m = 0; m < nl; ++m) {
 		const double arg = depth_ * (1.0 + svals_[m]);   // layer constant
 		for (int i = 0; i < N; ++i) {
@@ -284,6 +288,8 @@ bool SigmaFFTFill::setup(Irregular& irr, double dxg, double dyg,
 				const double e3 = std::exp(-2.0 * kj * depth_);
 				ChB[m][ix * nffty + iy] = (e1 + e2) / (1.0 + e3);
 				ShB[m][ix * nffty + iy] = (e1 - e2) / (1.0 + e3);
+				// d/ds of the bin profiles: ChB' = (kj d) ShB, ShB' = (kj d) ChB
+				kdB[ix * nffty + iy] = kj * depth_;
 			}
 		}
 	}
@@ -343,13 +349,22 @@ void SigmaFFTFill::fill(Irregular& irr, double t,
                         std::vector<double>& u_out,
                         std::vector<double>& v_out,
                         std::vector<double>& w_out,
-                        std::vector<double>* p_out)
+                        std::vector<double>* p_out,
+                        std::vector<double>* us_out,
+                        std::vector<double>* vs_out,
+                        std::vector<double>* ws_out,
+                        std::vector<double>* ps_out)
 {
 	const int N = irr.nfreq * irr.ndir;
 	const int nl = (int)svals_.size();
 	const int NP = npts();
 	const double g = irr.g;
 	const bool want_p = (p_out != nullptr);
+	// s-derivatives are all-or-nothing for the velocities (the lsgrid needs
+	// the three together); the pressure slope follows the pressure itself
+	const bool want_s = (us_out != nullptr && vs_out != nullptr
+	                     && ws_out != nullptr);
+	const bool want_ps = want_s && want_p && (ps_out != nullptr);
 	const std::complex<double> I(0.0, 1.0);
 
 	// component phasors at grid node (0,0); er includes the ramp
@@ -358,8 +373,11 @@ void SigmaFFTFill::fill(Irregular& irr, double t,
 	for (int n = 0; n < N; ++n) {
 		kxv[n] = irr.k[n] * irr.cth_cache[n];
 		kyv[n] = irr.k[n] * irr.sth_cache[n];
+		// uniform current: Doppler shift of the temporal phasor only (the
+		// lattice is untouched); kU is all zero without a current
 		const double ph = kxv[n] * x0_ + kyv[n] * y0_
-			- irr.omega[n] * t + irr.phase0_cache[n];
+			- irr.omega[n] * t - irr.kU[n] * (t - irr.tofmax)
+			+ irr.phase0_cache[n];
 		b[n] = irr.A[n] * std::exp(I * ph);
 		const double fr = irr.freq_ramp(t, irr.freq_ramptime[n],
 			irr.freq_starttime[n], irr.freq_duration[n]);
@@ -483,6 +501,12 @@ void SigmaFFTFill::fill(Irregular& irr, double t,
 	v_out.resize((size_t)nl * NP);
 	w_out.resize((size_t)nl * NP);
 	if (want_p) p_out->resize((size_t)nl * NP);
+	if (want_s) {
+		us_out->resize((size_t)nl * NP);
+		vs_out->resize((size_t)nl * NP);
+		ws_out->resize((size_t)nl * NP);
+	}
+	if (want_ps) ps_out->resize((size_t)nl * NP);
 
 	// Per-layer transforms: layers are independent -> OpenMP-parallel with
 	// per-layer private buffers. Under MPI each rank computes only the
@@ -501,6 +525,11 @@ void SigmaFFTFill::fill(Irregular& irr, double t,
 		std::vector<std::complex<double>> wk(NP), cc(N), cb(NP);
 		std::vector<double> u1, v1, phi1_s, Gf, Gf_s, Gx, Gy, ub, vb, p2s;
 		std::vector<double> p1f, Gt, p2t;
+		// s-derivatives of the layer fields (want_s): every first-order
+		// field differentiates through its vertical factor (Ch' = k d Sh,
+		// Sh' = k d Ch at fixed x), every bin field through ChB'/ShB'
+		std::vector<double> u1_s, v1_s, phi1_ss, Gf_ss, Gx_s, Gy_s;
+		std::vector<double> ub_s, vb_s, p2s_s, p1f_s, Gt_s, p2t_s;
 		const double sp1 = 1.0 + svals_[lay];
 		const double g1s = g * sp1;
 		const std::vector<double>& C1v = Ch1[lay];
@@ -551,10 +580,62 @@ void SigmaFFTFill::fill(Irregular& irr, double t,
 			evalB(cb, p2t, wk);
 		}
 
+		if (want_s) {
+			// d/ds of u1, v1: Ch1 -> k d Sh1
+			for (int n = 0; n < N; ++n)
+				cc[n] = (g * irr.k[n] / irr.omega[n])
+					* (irr.k[n] * depth_ * S1v[n]) * irr.cth_cache[n] * er[n];
+			eval1(cc, u1_s, wk);
+			for (int n = 0; n < N; ++n)
+				cc[n] = (g * irr.k[n] / irr.omega[n])
+					* (irr.k[n] * depth_ * S1v[n]) * irr.sth_cache[n] * er[n];
+			eval1(cc, v1_s, wk);
+			// d/ds of phi1_s: Sh1 -> k d Ch1
+			for (int n = 0; n < N; ++n)
+				cc[n] = (g / irr.omega[n]) * irr.k[n] * depth_
+					* (irr.k[n] * depth_ * C1v[n]) * (-I) * er[n];
+			eval1(cc, phi1_ss, wk);
+			// d/ds of Gf_s (Gf_s itself is d/ds of Gf): Ch1 -> k d Sh1
+			for (int n = 0; n < N; ++n)
+				cc[n] = (irr.k[n] / irr.omega[n]) * (irr.k[n] * depth_)
+					* (irr.k[n] * depth_ * S1v[n]) * (-I) * er[n];
+			eval1(cc, Gf_ss, wk);
+			// d/ds of Gx, Gy: Sh1 -> k d Ch1
+			for (int n = 0; n < N; ++n)
+				cc[n] = (irr.k[n] / irr.omega[n])
+					* (irr.k[n] * depth_ * C1v[n]) * kxv[n] * er[n];
+			eval1(cc, Gx_s, wk);
+			for (int n = 0; n < N; ++n)
+				cc[n] = (irr.k[n] / irr.omega[n])
+					* (irr.k[n] * depth_ * C1v[n]) * kyv[n] * er[n];
+			eval1(cc, Gy_s, wk);
+			// bin fields: ChB -> kd ShB, ShB -> kd ChB
+			for (int j = 0; j < NP; ++j) cb[j] = Cub[j] * kdB[j] * ShB[lay][j];
+			evalB(cb, ub_s, wk);
+			for (int j = 0; j < NP; ++j) cb[j] = Cvb[j] * kdB[j] * ShB[lay][j];
+			evalB(cb, vb_s, wk);
+			for (int j = 0; j < NP; ++j) cb[j] = Cws[j] * kdB[j] * ChB[lay][j];
+			evalB(cb, p2s_s, wk);
+			if (want_ps) {
+				for (int n = 0; n < N; ++n)
+					cc[n] = g * (irr.k[n] * depth_ * S1v[n]) * er[n];
+				eval1(cc, p1f_s, wk);
+				for (int n = 0; n < N; ++n)
+					cc[n] = -irr.k[n] * (irr.k[n] * depth_ * C1v[n]) * er[n];
+				eval1(cc, Gt_s, wk);
+				for (int j = 0; j < NP; ++j) cb[j] = Cpt[j] * kdB[j] * ShB[lay][j];
+				evalB(cb, p2t_s, wk);
+			}
+		}
+
 		double* urow = &u_out[(size_t)lay * NP];
 		double* vrow = &v_out[(size_t)lay * NP];
 		double* wrow = &w_out[(size_t)lay * NP];
 		double* prow = want_p ? &(*p_out)[(size_t)lay * NP] : nullptr;
+		double* usrow = want_s ? &(*us_out)[(size_t)lay * NP] : nullptr;
+		double* vsrow = want_s ? &(*vs_out)[(size_t)lay * NP] : nullptr;
+		double* wsrow = want_s ? &(*ws_out)[(size_t)lay * NP] : nullptr;
+		double* psrow = want_ps ? &(*ps_out)[(size_t)lay * NP] : nullptr;
 		for (int m = 0; m < NP; ++m) {
 			const double eta = eta_out[m];
 			const double Dcol = depth_ + eta;
@@ -569,6 +650,35 @@ void SigmaFFTFill::fill(Irregular& irr, double t,
 				+ g1s * (eta_y[m] * Gf[m] + eta1[m] * Gy[m])
 				+ cf * eta_y[m] * phis;
 			wrow[m] = phis / Dcol;
+			if (want_s) {
+				/* d/ds at fixed (x, y) of the three lines above. eta, eta1,
+				   eta_x, eta_y and Dcol do not depend on s; g1s = g(1+s)
+				   and cf = -(1+s)/Dcol differentiate to g and -1/Dcol. */
+				const double phi2_ss = p2s_s[m] + 2.0 * g * eta1[m] * Gf_s[m]
+					+ g1s * eta1[m] * Gf_ss[m];
+				const double phis_s = phi1_ss[m] + phi2_ss;
+				const double cf_s = -1.0 / Dcol;
+				usrow[m] = u1_s[m] + ub_s[m]
+					+ g * (eta_x[m] * Gf[m] + eta1[m] * Gx[m])
+					+ g1s * (eta_x[m] * Gf_s[m] + eta1[m] * Gx_s[m])
+					+ cf_s * eta_x[m] * phis + cf * eta_x[m] * phis_s;
+				vsrow[m] = v1_s[m] + vb_s[m]
+					+ g * (eta_y[m] * Gf[m] + eta1[m] * Gy[m])
+					+ g1s * (eta_y[m] * Gf_s[m] + eta1[m] * Gy_s[m])
+					+ cf_s * eta_y[m] * phis + cf * eta_y[m] * phis_s;
+				wsrow[m] = phis_s / Dcol;
+				if (want_ps) {
+					const double dphi2dt_s = p2t_s[m]
+						+ g * (eta1_t[m] * Gf[m] + eta1[m] * Gt[m])
+						+ g1s * (eta1_t[m] * Gf_s[m] + eta1[m] * Gt_s[m]);
+					const double w1 = phi1_s[m] / Dcol;
+					const double w1_s = phi1_ss[m] / Dcol;
+					psrow[m] = irr.rho * (p1f_s[m] - dphi2dt_s
+						+ (1.0 / Dcol) * eta1_t[m] * phis
+						+ (sp1 / Dcol) * eta1_t[m] * phis_s
+						- (u1[m] * u1_s[m] + v1[m] * v1_s[m] + w1 * w1_s));
+				}
+			}
 			if (want_p) {
 				/* dp_smit() in field form:
 				     p = rho*[ p1 - dphi2/dt|_s
@@ -597,6 +707,13 @@ void SigmaFFTFill::fill(Irregular& irr, double t,
 			MPI_Bcast(&w_out[(size_t)lay * NP], NP, MPI_DOUBLE, owner, cfdwm_mpi::comm());
 			if (want_p)
 				MPI_Bcast(&(*p_out)[(size_t)lay * NP], NP, MPI_DOUBLE, owner, cfdwm_mpi::comm());
+			if (want_s) {
+				MPI_Bcast(&(*us_out)[(size_t)lay * NP], NP, MPI_DOUBLE, owner, cfdwm_mpi::comm());
+				MPI_Bcast(&(*vs_out)[(size_t)lay * NP], NP, MPI_DOUBLE, owner, cfdwm_mpi::comm());
+				MPI_Bcast(&(*ws_out)[(size_t)lay * NP], NP, MPI_DOUBLE, owner, cfdwm_mpi::comm());
+			}
+			if (want_ps)
+				MPI_Bcast(&(*ps_out)[(size_t)lay * NP], NP, MPI_DOUBLE, owner, cfdwm_mpi::comm());
 		}
 #endif
 }

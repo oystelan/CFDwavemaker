@@ -2,6 +2,7 @@
 #include <math.h>
 #include <algorithm>
 #include <numeric>
+#include <limits>
 #include <omp.h>
 
 
@@ -145,6 +146,124 @@ double Irregular::dispersion_k(double om, double h) const {
 	return kk;
 }
 
+/* Uniform current (see Irregular.h). kU[i] = k_i . U with the component
+   direction theta_i + mtheta in the domain frame. Sized and zeroed even
+   without a current, so every phase expression can add
+   -kUt(i, t) = -k_i . X(t) unconditionally (adds exactly 0.0 then). */
+void Irregular::rebuild_doppler()
+{
+	const int N = nfreq * ndir;
+	kU.assign(N, 0.0);
+	kcx.assign(N, 0.0);
+	kcy.assign(N, 0.0);
+	if (!has_current()) return;
+	const double mt = mtheta * PI / 180.0;
+	for (int i = 0; i < N; ++i) {
+		const double th = theta[i] + mt;
+		kcx[i] = k[i] * std::cos(th);
+		kcy[i] = k[i] * std::sin(th);
+		kU[i] = kcx[i] * Ux + kcy[i] * Uy;
+	}
+}
+
+/* Time-varying Doppler current (see Irregular.h). The table holds U at
+   sorted nodes; X, Y are the exact integrals of the piecewise-linear U
+   from tofmax, so doppler_displacement() is O(log n) and the frames
+   coincide at tofmax whatever the nodes. */
+void Irregular::set_doppler_table(const std::vector<double>& t,
+	const std::vector<double>& ux, const std::vector<double>& uy)
+{
+	dop.t.clear(); dop.Ux.clear(); dop.Uy.clear(); dop.X.clear(); dop.Y.clear();
+	const size_t n = t.size();
+	if (n < 2 || ux.size() != n || uy.size() != n) return;
+	dop.t = t; dop.Ux = ux; dop.Uy = uy;
+	dop.X.assign(n, 0.0); dop.Y.assign(n, 0.0);
+	// cumulative trapezoid from the first node (exact for piecewise-linear U)
+	for (size_t j = 1; j < n; ++j) {
+		const double h = t[j] - t[j - 1];
+		dop.X[j] = dop.X[j - 1] + 0.5 * h * (ux[j - 1] + ux[j]);
+		dop.Y[j] = dop.Y[j - 1] + 0.5 * h * (uy[j - 1] + uy[j]);
+	}
+	// shift so that X(tofmax) = Y(tofmax) = 0
+	double X0, Y0;
+	doppler_displacement(tofmax, X0, Y0);
+	for (size_t j = 0; j < n; ++j) { dop.X[j] -= X0; dop.Y[j] -= Y0; }
+}
+
+void Irregular::doppler_displacement(double t, double& X, double& Y) const
+{
+	if (dop.t.empty()) {
+		X = Ux * (t - tofmax);
+		Y = Uy * (t - tofmax);
+		return;
+	}
+	// one search per distinct time per thread: the per-component loops of
+	// every kinematics call ask for the same t
+	thread_local double tc = std::numeric_limits<double>::quiet_NaN(), Xc = 0., Yc = 0.;
+	thread_local const DopplerTable* who = nullptr;
+	if (who == &dop && t == tc) { X = Xc; Y = Yc; return; }
+	const std::vector<double>& T = dop.t;
+	const size_t n = T.size();
+	if (t <= T.front()) {
+		X = dop.X.front() + dop.Ux.front() * (t - T.front());
+		Y = dop.Y.front() + dop.Uy.front() * (t - T.front());
+	}
+	else if (t >= T.back()) {
+		X = dop.X.back() + dop.Ux.back() * (t - T.back());
+		Y = dop.Y.back() + dop.Uy.back() * (t - T.back());
+	}
+	else {
+		const size_t j = std::upper_bound(T.begin(), T.end(), t) - T.begin() - 1;
+		const double h = T[j + 1] - T[j];
+		const double s = (t - T[j]);
+		const double ax = (dop.Ux[j + 1] - dop.Ux[j]) / h;
+		const double ay = (dop.Uy[j + 1] - dop.Uy[j]) / h;
+		X = dop.X[j] + dop.Ux[j] * s + 0.5 * ax * s * s;
+		Y = dop.Y[j] + dop.Uy[j] * s + 0.5 * ay * s * s;
+	}
+	who = &dop; tc = t; Xc = X; Yc = Y;
+}
+
+void Irregular::doppler_current(double t, double& ux, double& uy) const
+{
+	ux = uy = 0.;
+	if (!has_current()) return;
+	if (dop.t.empty()) { ux = Ux; uy = Uy; return; }
+	const std::vector<double>& T = dop.t;
+	if (t <= T.front()) { ux = dop.Ux.front(); uy = dop.Uy.front(); return; }
+	if (t >= T.back()) { ux = dop.Ux.back(); uy = dop.Uy.back(); return; }
+	const size_t j = std::upper_bound(T.begin(), T.end(), t) - T.begin() - 1;
+	const double s = (t - T[j]) / (T[j + 1] - T[j]);
+	ux = dop.Ux[j] + s * (dop.Ux[j + 1] - dop.Ux[j]);
+	uy = dop.Uy[j] + s * (dop.Uy[j + 1] - dop.Uy[j]);
+}
+
+/* Doppler-shifted dispersion relation (om_abs - k Up)^2 = g k tanh(k h),
+   solved by Newton for the branch with positive intrinsic frequency
+   sigma = om_abs - k Up. Start from the still-water wavenumber; a
+   following current (Up > 0) lowers k, an opposing one raises it. An
+   opposing current faster than the group velocity has no such branch
+   (wave blocking): the iteration then runs into sigma <= 0 or the
+   extremum of f, and we report failure instead of a spurious root. */
+bool Irregular::doppler_k(double om_abs, double Up, double h, double& kk) const
+{
+	kk = dispersion_k(om_abs, h);
+	if (Up == 0.0) return true;
+	for (int it = 0; it < 100; it++) {
+		const double sig = om_abs - kk * Up;
+		if (sig <= 0.0) return false;
+		const double th = tanh(std::min(kk * h, 50.));
+		const double f = sig * sig - g * kk * th;
+		const double df = -2.0 * sig * Up - g * th - g * kk * h * (1. - th * th);
+		if (df >= 0.0) return false;   // past the turning point of f: blocked
+		const double dk = f / df;
+		kk -= dk;
+		if (kk <= 0.0) return false;
+		if (std::fabs(dk) < 1e-14 * kk) return (om_abs - kk * Up) > 0.0;
+	}
+	return false;
+}
+
 /* Slope-corrected first-order kinematics over variable bathymetry
    (theory: seabed_development/sloping_seabed_notes.tex; validation:
    seabed_development/rb_residual/). Per evaluation point the depth and
@@ -171,7 +290,7 @@ struct FirstOrderLocal {
 thread_local FirstOrderLocal first_order_cache;
 } // namespace
 
-UVWP Irregular::uvwp1_slope(double t, double xx, double yy, double zz) {
+UVWP Irregular::uvwp1_slope(double t, double xx, double yy, double zz, UVWP* dz) {
 	double h = seabed.depth(xx, yy);
 	double hx, hy;
 	seabed.gradient(xx, yy, hx, hy);
@@ -186,6 +305,8 @@ UVWP Irregular::uvwp1_slope(double t, double xx, double yy, double zz) {
 
 	UVWP res;
 	res.u = 0.; res.v = 0.; res.w = 0.; res.p = 0.;
+	UVWP d; // d/dz: dF/dz = k Fp and dFp/dz = k F (same denominator)
+	d.u = 0.; d.v = 0.; d.w = 0.; d.p = 0.;
 	const std::complex<double> I(0., 1.);
 	for (int i = 0; i < N; i++) {
 		double thi = theta[i] + (mtheta * PI / 180.);
@@ -193,7 +314,7 @@ UVWP Irregular::uvwp1_slope(double t, double xx, double yy, double zz) {
 		double kl = f.kl[i];
 		double beta = cth * hx + sth * hy; // khat . grad h
 		double arg = kl * (cth * (xx - fpoint[0]) + sth * (yy - fpoint[1]))
-			- omega[i] * t + omega[i] * tofmax + phase[i];
+			- omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 		double kzh = kl * std::max(zz + h, 0.); // clamp below the bed
 		double kh = kl * h;
 		double C = cosh(kzh) / cosh(kh);
@@ -206,11 +327,17 @@ UVWP Irregular::uvwp1_slope(double t, double xx, double yy, double zz) {
 			freq_duration[i]);
 		double fac = A[i] * g / omega[i] * ramp;
 		double FE = std::real(F * E);
+		double FpE = std::real(Fp * E);
 		res.u += fac * kl * cth * FE;
 		res.v += fac * kl * sth * FE;
 		res.w += fac * kl * std::imag(Fp * E);
 		res.p += rho * g * A[i] * ramp * FE;
+		d.u += fac * kl * cth * kl * FpE;
+		d.v += fac * kl * sth * kl * FpE;
+		d.w += fac * kl * kl * std::imag(F * E);
+		d.p += rho * g * A[i] * ramp * kl * FpE;
 	}
+	if (dz) *dz = d;
 	return res;
 }
 
@@ -235,7 +362,7 @@ double Irregular::eta1_slope(double t, double xx, double yy) {
 		double thi = theta[i] + (mtheta * PI / 180.);
 		double arg = f.kl[i] * (cos(thi) * (xx - fpoint[0])
 			+ sin(thi) * (yy - fpoint[1]))
-			- omega[i] * t + omega[i] * tofmax + phase[i];
+			- omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 		welev += A[i] * cos(arg)
 			* freq_ramp(t, freq_ramptime[i], freq_starttime[i],
 				freq_duration[i]);
@@ -287,7 +414,7 @@ void Irregular::build_local_pair_set(double h, LocalPairSet& s) const {
 
 			LocalPairSet::P p{};
 			p.i = i; p.m = m;
-			p.kmax_p = ((ki + km) <= kmax_l); // interaction limit
+			p.kmax_p = ((ki + km) <= sum_limit_k(kmax_l)); // interaction limit
 			p.k_p = sqrt(ki2 + km2 + 2. * kikm * gamma_nm);
 			p.k_mn = sqrt(ki2 + km2 - 2. * kikm * gamma_nm);
 
@@ -334,7 +461,7 @@ double Irregular::eta2_slope(double t, double xx, double yy) {
 	std::vector<double> cphi(N), sphi(N), rmp(N);
 	for (int i = 0; i < N; i++) {
 		const double ph = s.kl[i] * (s.cth[i] * dxp + s.sth[i] * dyp)
-			- omega[i] * t + omega[i] * tofmax + phase[i];
+			- omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 		cphi[i] = cos(ph); sphi[i] = sin(ph);
 		rmp[i] = freq_ramp(t, freq_ramptime[i], freq_starttime[i],
 			freq_duration[i]);
@@ -366,7 +493,7 @@ double Irregular::eta2_slope(double t, double xx, double yy) {
    with local coefficients; the Bernoulli term uses the slope-corrected
    first-order velocities (phi = phi1_mod + phi2_SD). The returned p
    INCLUDES the rho factor (unlike uvw2). zz measured from swl. */
-UVWP Irregular::uvwp2_slope(double t, double xx, double yy, double zz) {
+UVWP Irregular::uvwp2_slope(double t, double xx, double yy, double zz, UVWP* dz) {
 	const int N = nfreq * ndir;
 	const double h = seabed.depth(xx, yy);
 	LocalPairSet& s = local_pair_cache;
@@ -378,13 +505,14 @@ UVWP Irregular::uvwp2_slope(double t, double xx, double yy, double zz) {
 	std::vector<double> cphi(N), sphi(N), rmp(N);
 	for (int i = 0; i < N; i++) {
 		const double ph = s.kl[i] * (s.cth[i] * dxp + s.sth[i] * dyp)
-			- omega[i] * t + omega[i] * tofmax + phase[i];
+			- omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 		cphi[i] = cos(ph); sphi[i] = sin(ph);
 		rmp[i] = freq_ramp(t, freq_ramptime[i], freq_starttime[i],
 			freq_duration[i]);
 	}
 
 	double us = 0., vs = 0., ws = 0., ps = 0.;
+	double usz = 0., vsz = 0., wsz = 0., psz = 0.; // d/dz: cc' = kk sc, sc' = kk cc
 	for (int i = 0; i < N; i++) {
 		if (omega[i] > dw_cutoff) continue;
 		const double ki = s.kl[i], oi = omega[i];
@@ -394,10 +522,13 @@ UVWP Irregular::uvwp2_slope(double t, double xx, double yy, double zz) {
 		const double sin2 = 2. * sphi[i] * cphi[i];
 		const double cc = cosh(2. * ki * zpd) / s.c2kd[i];
 		const double sc = sinh(2. * ki * zpd) / s.c2kd[i];
-		us += AA * (2. * ki * s.cth[i]) * cos2 * cc * rmp[i];
-		vs += AA * (2. * ki * s.sth[i]) * cos2 * cc * rmp[i];
-		ws += AA * (2. * ki) * sin2 * sc * rmp[i];
-		ps += AA * (2. * oi) * cos2 * cc * rmp[i];
+		const double au = AA * (2. * ki * s.cth[i]) * cos2 * rmp[i];
+		const double av = AA * (2. * ki * s.sth[i]) * cos2 * rmp[i];
+		const double aw = AA * (2. * ki) * sin2 * rmp[i];
+		const double ap = AA * (2. * oi) * cos2 * rmp[i];
+		us += au * cc; vs += av * cc; ws += aw * sc; ps += ap * cc;
+		const double kk = 2. * ki;
+		usz += au * kk * sc; vsz += av * kk * sc; wsz += aw * kk * cc; psz += ap * kk * sc;
 	}
 	for (size_t q = 0; q < s.pairs.size(); q++) {
 		const LocalPairSet::P& p = s.pairs[q];
@@ -413,10 +544,13 @@ UVWP Irregular::uvwp2_slope(double t, double xx, double yy, double zz) {
 			const double den = cosh(p.k_p * h);
 			const double cc = cosh(p.k_p * zpd) / den;
 			const double sc = sinh(p.k_p * zpd) / den;
-			us += AA * BB * (ki * s.cth[i] + km * s.cth[m]) * cp * cc * ri;
-			vs += AA * BB * (ki * s.sth[i] + km * s.sth[m]) * cp * cc * ri;
-			ws += AA * BB * p.k_p * sp2 * sc * ri;
-			ps += AA * BB * (oi + om) * cp * cc * ri;
+			const double au = AA * BB * (ki * s.cth[i] + km * s.cth[m]) * cp * ri;
+			const double av = AA * BB * (ki * s.sth[i] + km * s.sth[m]) * cp * ri;
+			const double aw = AA * BB * p.k_p * sp2 * ri;
+			const double ap = AA * BB * (oi + om) * cp * ri;
+			us += au * cc; vs += av * cc; ws += aw * sc; ps += ap * cc;
+			usz += au * p.k_p * sc; vsz += av * p.k_p * sc;
+			wsz += aw * p.k_p * cc; psz += ap * p.k_p * sc;
 		}
 		if (p.has_minus) {
 			const double CC = p.D_mn / (oi - om);
@@ -425,23 +559,29 @@ UVWP Irregular::uvwp2_slope(double t, double xx, double yy, double zz) {
 			const double den = cosh(p.k_mn * h);
 			const double cc = cosh(p.k_mn * zpd) / den;
 			const double sc = sinh(p.k_mn * zpd) / den;
-			us += AA * CC * (ki * s.cth[i] - km * s.cth[m]) * cm * cc * ri;
-			vs += AA * CC * (ki * s.sth[i] - km * s.sth[m]) * cm * cc * ri;
-			ws += AA * CC * p.k_mn * sm2 * sc * ri;
-			ps += AA * CC * (oi - om) * cm * cc * ri;
+			const double au = AA * CC * (ki * s.cth[i] - km * s.cth[m]) * cm * ri;
+			const double av = AA * CC * (ki * s.sth[i] - km * s.sth[m]) * cm * ri;
+			const double aw = AA * CC * p.k_mn * sm2 * ri;
+			const double ap = AA * CC * (oi - om) * cm * ri;
+			us += au * cc; vs += av * cc; ws += aw * sc; ps += ap * cc;
+			usz += au * p.k_mn * sc; vsz += av * p.k_mn * sc;
+			wsz += aw * p.k_mn * cc; psz += ap * p.k_mn * sc;
 		}
 	}
 
 	// quadratic Bernoulli term from the slope-corrected first order
 	{
-		UVWP s1 = uvwp1_slope(t, xx, yy, zz);
+		UVWP d1;
+		UVWP s1 = uvwp1_slope(t, xx, yy, zz, &d1);
 		double u1v = s1.u, v1v = s1.v, w1v = s1.w;
 		ps -= 0.5 * (u1v * u1v + v1v * v1v + w1v * w1v);
+		psz -= u1v * d1.u + v1v * d1.v + w1v * d1.w;
 	}
 
 	UVWP res;
 	res.u = us; res.v = vs; res.w = ws;
 	res.p = rho * ps;
+	if (dz) { dz->u = usz; dz->v = vsz; dz->w = wsz; dz->p = rho * psz; }
 	return res;
 }
 
@@ -522,7 +662,7 @@ double Irregular::eta1(double t, double xx, double yy) {
 
 		phi = omega[i] * tofmax + phase[i];
 		welev += A[i] * cos(k[i] * (cos(theta[i] + (mtheta * PI / 180.)) * (xx - fpoint[0]) 
-			+ sin(theta[i] + (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi) *
+			+ sin(theta[i] + (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi) *
 			freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 		//std::cout << i << ": A" << A[i] << std::endl;
 	}
@@ -662,7 +802,7 @@ void Irregular::fact_build_eta2(FactCoeffs& c, double t)
 
     std::vector<std::complex<double>> E(N);
     for (int i = 0; i < N; ++i) {
-        const double psi = -omega[i] * t + phase0_cache[i];
+        const double psi = -omega[i] * t - kUt(i, t) + phase0_cache[i];
         E[i] = std::complex<double>(std::cos(psi), std::sin(psi));
     }
 
@@ -680,10 +820,9 @@ void Irregular::fact_build_eta2(FactCoeffs& c, double t)
         const double alpha_nn_plus =
             (D_nn_plus - (ki * ki - Rni * Rni)) / Rni + 2.0 * Rni;
 
-        if (2.0 * ki <= kmax_cache) {
-            c.eta2_bins[2 * fact_n[i]] +=
-                (0.25 * A[i] * A[i] * alpha_nn_plus * c.ramp[i]) * E[i] * E[i];
-        }
+        // diagonal kept (no 2k <= kmax gate), as in uvw2
+        c.eta2_bins[2 * fact_n[i]] +=
+            (0.25 * A[i] * A[i] * alpha_nn_plus * c.ramp[i]) * E[i] * E[i];
     }
 
     // pair terms -> bins n_i + n_m (sum) and n_m - n_i (difference)
@@ -762,7 +901,7 @@ double Irregular::eta2(double t, double xx, double yy)
     for (int i = 0; i < N; ++i) {
         const double ph =
             k[i] * (cth_cache[i] * dxp + sth_cache[i] * dyp)
-            - omega[i] * t
+            - omega[i] * t - kUt(i, t)
             + phase0_cache[i];
 
         cphi[i] = std::cos(ph);
@@ -787,10 +926,10 @@ double Irregular::eta2(double t, double xx, double yy)
         const double alpha_nn_plus =
             (D_nn_plus - (ki * ki - Rni * Rni)) / Rni + 2.0 * Rni;
 
-        if (2.0 * ki <= kmax_cache) {
-            const double cos_2phi_i = cphi[i] * cphi[i] - sphi[i] * sphi[i];
-            eta2_total += 0.25 * A[i] * A[i] * alpha_nn_plus * cos_2phi_i * ramp[i];
-        }
+        // diagonal kept (no 2k <= kmax gate): the same rule as uvw2, so the
+        // surface and the kinematics are one second-order field
+        const double cos_2phi_i = cphi[i] * cphi[i] - sphi[i] * sphi[i];
+        eta2_total += 0.25 * A[i] * A[i] * alpha_nn_plus * cos_2phi_i * ramp[i];
     }
 
     // off-diagonal terms from pair cache
@@ -819,12 +958,10 @@ double Irregular::eta2(double t, double xx, double yy)
 
 /* Untruncated second-order elevation for the smit s-coordinate path.
    Same Sharma & Dean interaction coefficients as eta2(), but WITHOUT the
-   kmax truncation: the sigma-theory free surface must carry the full
-   bound harmonics for the dynamic BC p(eta) = rho*g*eta to close (the
-   kmax convention drops ALL self-interactions of the upper half of the
-   spectrum - for a single component it removes the entire Stokes second
-   harmonic). Mean set-down (i=m difference terms) remains excluded,
-   matching the S&D convention. */
+   kmax limit on the sum interactions: the sigma-theory free surface must
+   carry the full bound harmonics for the dynamic BC p(eta) = rho*g*eta to
+   close. Mean set-down (i=m difference terms) remains excluded, matching
+   the S&D convention. */
 double Irregular::eta2_full(double t, double xx, double yy)
 {
     const int N = nfreq * ndir;
@@ -842,7 +979,7 @@ double Irregular::eta2_full(double t, double xx, double yy)
     for (int i = 0; i < N; ++i) {
         const double ph =
             k[i] * (cth_cache[i] * dxp + sth_cache[i] * dyp)
-            - omega[i] * t
+            - omega[i] * t - kUt(i, t)
             + phase0_cache[i];
 
         cphi[i] = std::cos(ph);
@@ -910,7 +1047,7 @@ void Irregular::second_order_init() {
 		//double eta2_t = 0;
 		if (omega[i] <= dw_cutoff) {
 			double thi = theta[i] + (mtheta * PI / 180.);
-			//double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
+			//double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 			double Rn = k[i] * tanh(k[i] * depth);
 			double Rsn = sqrt(Rn);
 
@@ -918,10 +1055,9 @@ void Irregular::second_order_init() {
 			double D_nn_plus = (6. * Rsn * Rsn * (k[i] * k[i] - Rn * Rn)) / (2. * Rsn * Rsn - k[i] * tanh(2. * k[i] * depth));
 			double alpha_nn_plus = (D_nn_plus - (k[i] * k[i] - Rn * Rn)) / Rn + 2. * Rn;
 
-			if (2 * k[i] <= kmax) {
-				eta2_diag[i] = 0.25 * A[i] * A[i] * alpha_nn_plus;// * cos(2 * phi_i);
-				uvw2_diag[i] = 0.25*(A[i] * g/ omega[i])*(A[i] * g / omega[i])*(D_nn_plus/(2*omega[i]))*2*k[i];
-			}
+			// diagonal kept (no 2k <= kmax gate), as in eta2/uvw2
+			eta2_diag[i] = 0.25 * A[i] * A[i] * alpha_nn_plus;// * cos(2 * phi_i);
+			uvw2_diag[i] = 0.25*(A[i] * g/ omega[i])*(A[i] * g / omega[i])*(D_nn_plus/(2*omega[i]))*2*k[i];
 			
 
 
@@ -931,7 +1067,7 @@ void Irregular::second_order_init() {
 				
 				if ((omega[m] <= dw_cutoff) && abs(omega[i] - omega[m]) <= dw_bandwidth) {
 					double thm = theta[m] + (mtheta * PI / 180.);
-					//double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
+					//double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t - kUt(m, t) + omega[m] * tofmax + phase[m];
 
 					double gamma_nm = cos(thi - thm);
 					double k_nm_plus = sqrt(k[i] * k[i] + k[m] * k[m] + (2. * k[i] * k[m] * gamma_nm));
@@ -943,7 +1079,7 @@ void Irregular::second_order_init() {
 					double Rsnm2minus = pow(Rsn - Rsm, 2.);
 
 
-					if ((k[i] + k[m]) <= kmax) {
+					if ((k[i] + k[m]) <= sum_limit_k(kmax)) {
 						double D_nm_plus = (2. * Rsnm2plus * (k[i] * k[m] * gamma_nm - Rn * Rm)) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth)) +
 							((Rsn + Rsm) * (Rsn * (k[m] * k[m] - Rm * Rm) + Rsm * (k[i] * k[i] - Rn * Rn))) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth));
 						double alpha_nm_plus = (D_nm_plus - (k[i] * k[m] * gamma_nm - Rn * Rm)) / sqrt(Rn * Rm) + (Rn + Rm);
@@ -976,14 +1112,14 @@ double Irregular::eta2_boost(double t, double xx, double yy) {
 		double eta2_t = 0;
 		
 		double thi = theta[i] + (mtheta * PI / 180.);
-		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
+		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 		
 		eta2_t += eta2_diag[i]*cos(2 * phi_i);
 
 		// Off-diagonal (sum over half only due to symmetry)
 		for (int m = i + 1; m < nfreq * ndir; m++) {
 			double thm = theta[m] + (mtheta * PI / 180.);
-			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
+			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t - kUt(m, t) + omega[m] * tofmax + phase[m];
 
 			eta2_t += eta2_sum[i*(nfreq * ndir)+ m] * cos(phi_i + phi_m); // sum term			
 			eta2_t += eta2_diff[i*(nfreq * ndir)+ m] * cos(phi_i - phi_m); // difference term
@@ -994,6 +1130,40 @@ double Irregular::eta2_boost(double t, double xx, double yy) {
 }
 
 
+/* First-order u, v, w and dynamic pressure in one pass. Term by term the
+   same sums as u1/v1/w1/dp1 (one phase evaluation per component instead of
+   four). With dz, the analytic vertical derivatives come along for free:
+   d/dz profileX = k profileZ and d/dz profileZ = k profileX. */
+UVWP Irregular::uvw1(double t, double xx, double yy, double zz, UVWP* dz) {
+	const int N = ndir * nfreq;
+	const double mt = mtheta * PI / 180.;
+	UVWP r; r.u = 0.; r.v = 0.; r.w = 0.; r.p = 0.;
+	UVWP d; d.u = 0.; d.v = 0.; d.w = 0.; d.p = 0.;
+	for (int i = 0; i < N; i++) {
+		const double thi = theta[i] + mt;
+		const double cth = cos(thi), sth = sin(thi);
+		const double arg = k[i] * (cth * (xx - fpoint[0]) + sth * (yy - fpoint[1]))
+			- omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
+		const double c = cos(arg), s = sin(arg);
+		const double ckd = cosh(k[i] * depth);
+		const double C = cosh(k[i] * (zz + depth)) / ckd;
+		const double S = sinh(k[i] * (zz + depth)) / ckd;
+		const double ramp = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
+		const double fac = A[i] * g * k[i] / omega[i] * ramp;
+		const double fp = A[i] * rho * g * ramp;
+		r.u += fac * cth * c * C;
+		r.v += fac * sth * c * C;
+		r.w += fac * s * S;
+		r.p += fp * c * C;
+		d.u += fac * cth * c * k[i] * S;
+		d.v += fac * sth * c * k[i] * S;
+		d.w += fac * s * k[i] * C;
+		d.p += fp * c * k[i] * S;
+	}
+	if (dz) *dz = d;
+	return r;
+}
+
 double Irregular::u1(double t, double xx, double yy, double zz) {
 
 	double usum = 0.0;
@@ -1003,7 +1173,7 @@ double Irregular::u1(double t, double xx, double yy, double zz) {
 		phi = omega[i] * tofmax + phase[i];
 		usum +=  A[i] * g * k[i] / omega[i] * profileX(i, xx, yy, zz)
 			* cos(theta[i] + (mtheta * PI / 180.)) * cos(k[i] * (cos(theta[i] + (mtheta * PI / 180.))
-				* (xx - fpoint[0]) + sin(theta[i] + (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi)*
+				* (xx - fpoint[0]) + sin(theta[i] + (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 			freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 
@@ -1022,7 +1192,7 @@ double Irregular::v1(double t, double xx, double yy, double zz) {
 		phi = omega[i] * tofmax + phase[i];
 		vsum += A[i] * g * k[i] / omega[i] * profileX(i, xx, yy, zz)
 			* sin(theta[i] + (mtheta * PI / 180.)) * cos(k[i] * (cos(theta[i] + (mtheta * PI / 180.)) * (xx - fpoint[0])
-				+ sin(theta[i] + (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi)*
+				+ sin(theta[i] + (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 			freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 
@@ -1041,7 +1211,7 @@ double Irregular::w1(double t, double xx, double yy, double zz) {
 		phi = omega[i] * tofmax + phase[i];
 		wsum += A[i] * g * k[i] / omega[i] * profileZ(i, xx, yy, zz)
 			* sin(k[i] * (cos(theta[i] + (mtheta * PI / 180.)) * (xx - fpoint[0]) + sin(theta[i] + (mtheta 
-				* PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi)*
+				* PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 			freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 
@@ -1049,63 +1219,11 @@ double Irregular::w1(double t, double xx, double yy, double zz) {
 
 }
 
-/* Second order horizontal velocity U for a sinus wave */
+/* Second-order horizontal velocity U, pointwise. Routed through uvw2() so the
+   direct API applies the same Sharma & Dean truncation as the lsgrid nodes
+   (dw_cutoff, bandwidth, and the sum interaction limit k_i + k_m <= kmax). */
 double Irregular::u2(double t, double xx, double yy, double zz) {
-
-	double usum2_t = 0;
-	
-	for (int i = 0; i < nfreq * ndir; i++) {
-		double usum2 = 0;
-		double thi = theta[i]+ (mtheta * PI / 180.);
-		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
-		double Rn = k[i] * tanh(k[i] * depth);
-		double Rsn = sqrt(Rn);
-
-		// Diagonal terms
-		double D_nn_plus = ( 6.*Rsn*Rsn * (k[i] * k[i] - Rn * Rn))/(2.* Rsn* Rsn - k[i] * tanh(2*k[i] * depth));		
-		double AA = 0.25*(A[i] * g/ omega[i])*(A[i] * g / omega[i])*(D_nn_plus/(2*omega[i]));
-		usum2 += AA*(2*k[i]*cos(thi)) * cos(2*phi_i) * cosh(2*k[i]*(zz+depth)) / cosh(2*k[i]*depth);
-
-		// Off-diagonals
-		for (int m = i + 1; m < nfreq * ndir; m++) {
-			double thm = theta[m]+ (mtheta * PI / 180.);
-			
-			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
-
-			double gamma_nm = cos(thi - thm);
-			double k_nm_plus = sqrt(k[i] * k[i] + k[m] * k[m] + (2. * k[i] * k[m] * gamma_nm));
-			double k_nm_minus = sqrt(k[i] * k[i] + k[m] * k[m] - (2. * k[i] * k[m] * gamma_nm));
-
-			double Rm = k[m] * tanh(k[m] * depth);
-
-			double Rsm = sqrt(Rm);
-			
-			double Rsnm2plus = pow(Rsn + Rsm, 2.);
-			double Rsnm2minus = pow(Rsn - Rsm, 2.);
-
-			double D_nm_plus = (2. * Rsnm2plus * (k[i] * k[m] * gamma_nm - Rn * Rm)) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth)) + 
-			((Rsn + Rsm) * (Rsn*(k[m]*k[m] - Rm * Rm) + Rsm*(k[i] * k[i] - Rn * Rn))) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth));
-
-			double D_nm_minus = (2. * Rsnm2minus * (k[i] * k[m] * gamma_nm + Rn * Rm)) / (Rsnm2minus - k_nm_minus * tanh(k_nm_minus * depth)) + ((Rsn - Rsm) * (-Rsn*(k[m]*k[m] - Rm * Rm) + Rsm*(k[i]*k[i] - Rn * Rn))) / (Rsnm2minus - k_nm_minus * tanh(k_nm_minus * depth));
-
-			double AA = 0.5*(A[i] * g / omega[i]) * (A[m] * g / omega[m]);
-			double BB = (D_nm_plus/(omega[i]+omega[m]));
-			double coshcosh_plus = cosh(k_nm_plus*(zz+depth))/cosh(k_nm_plus*depth);
-
-			// Sum terms
-			usum2 += AA * BB * (k[i]*cos(thi) + k[m]*cos(thm)) * cos(phi_i + phi_m) * coshcosh_plus;
-	
-			if (k[i] != k[m]){
-				double CC = (D_nm_minus/(omega[i]-omega[m])); 
-				double coshcosh_minus = cosh(k_nm_minus*(zz+depth))/cosh(k_nm_minus*depth);
-				
-				// Diff terms
-				usum2 += AA * CC * (k[i]*cos(thi)-k[m]*cos(thm)) * cos(phi_i-phi_m) * coshcosh_minus;
-			}	
-		}
-		usum2_t += usum2*freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
-	}
-	return usum2_t;
+	return uvw2(t, xx, yy, zz).u;
 }
 
 /* Second order horizontal velocity U for a sinus wave */
@@ -1116,7 +1234,7 @@ double Irregular::u2_boost(double t, double xx, double yy, double zz) {
 	for (int i = 0; i < nfreq * ndir; i++) {
 		double usum2 = 0;
 		double thi = theta[i]+ (mtheta * PI / 180.);
-		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
+		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 
 		// Diagonal terms
 		usum2 += uvw2_diag[i] * cos(thi) * cos(2*phi_i) * cosh(2*k[i]*(zz+depth)) / cosh(2*k[i]*depth);
@@ -1124,7 +1242,7 @@ double Irregular::u2_boost(double t, double xx, double yy, double zz) {
 		// Off-diagonals
 		for (int m = i + 1; m < nfreq * ndir; m++) {
 			double thm = theta[m]+ (mtheta * PI / 180.);
-			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
+			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t - kUt(m, t) + omega[m] * tofmax + phase[m];
 			double gamma_nm = cos(thi - thm);
 			double k_nm_plus = sqrt(k[i] * k[i] + k[m] * k[m] + (2. * k[i] * k[m] * gamma_nm));
 			double k_nm_minus = sqrt(k[i] * k[i] + k[m] * k[m] - (2. * k[i] * k[m] * gamma_nm));
@@ -1143,64 +1261,9 @@ double Irregular::u2_boost(double t, double xx, double yy, double zz) {
 }
 
 
-/* Second order horizontal velocity V for a sinus wave */
+/* Second-order horizontal velocity V, pointwise (see u2). */
 double Irregular::v2(double t, double xx, double yy, double zz) {
-
-	//double eta1_t = 0;
-	double vsum2_t = 0;
-
-	for (int i = 0; i < nfreq * ndir; i++) {
-		double vsum2 = 0;		
-		double thi = theta[i]+ (mtheta * PI / 180.);
-		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
-		double Rn = k[i] * tanh(k[i] * depth);
-		double Rsn = sqrt(Rn);
-
-		// Diagonal terms
-		double D_nn_plus = ( 6.*Rsn*Rsn * (k[i] * k[i] - Rn * Rn))/(2.* Rsn* Rsn - k[i] * tanh(2*k[i] * depth));		
-		double AA = 0.25*(A[i] * g/ omega[i])*(A[i] * g / omega[i])*(D_nn_plus/(2*omega[i]));
-		vsum2 += AA*(2*k[i]*sin(thi)) * cos(2*phi_i) * cosh(2*k[i]*(zz+depth)) / cosh(2*k[i]*depth); 
-
-		for (int m = i + 1; m < nfreq * ndir; m++) {
-			double thm = theta[m]+ (mtheta * PI / 180.);
-			
-			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
-
-			double gamma_nm = cos(thi - thm);
-			double k_nm_plus = sqrt(k[i] * k[i] + k[m] * k[m] + (2. * k[i] * k[m] * gamma_nm));
-			double k_nm_minus = sqrt(k[i] * k[i] + k[m] * k[m] - (2. * k[i] * k[m] * gamma_nm));
-
-			double Rm = k[m] * tanh(k[m] * depth);
-
-			double Rsm = sqrt(Rm);
-			
-			double Rsnm2plus = pow(Rsn + Rsm, 2.);
-			double Rsnm2minus = pow(Rsn - Rsm, 2.);
-
-			double D_nm_plus = (2. * Rsnm2plus * (k[i] * k[m] * gamma_nm - Rn * Rm)) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth)) + 
-			((Rsn + Rsm) * (Rsn*(k[m]*k[m] - Rm * Rm) + Rsm*(k[i] * k[i] - Rn * Rn))) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth));
-
-			double D_nm_minus = (2. * Rsnm2minus * (k[i] * k[m] * gamma_nm + Rn * Rm)) / (Rsnm2minus - k_nm_minus * tanh(k_nm_minus * depth)) 
-			+ ((Rsn - Rsm) * (-Rsn*(k[m]*k[m] - Rm * Rm) + Rsm*(k[i]*k[i] - Rn * Rn))) / (Rsnm2minus - k_nm_minus * tanh(k_nm_minus * depth));
-
-			double AA = 0.5*(A[i] * g / omega[i]) * (A[m] * g / omega[m]);
-			double BB = (D_nm_plus/(omega[i]+omega[m]));
-			double coshcosh_plus = cosh(k_nm_plus*(zz+depth))/cosh(k_nm_plus*depth);
-			
-			// Sum terms
-			vsum2 += AA * BB * (k[i]*sin(thi) + k[m]*sin(thm)) * cos(phi_i + phi_m) * coshcosh_plus;
-	
-			if (k[i] != k[m]){
-				double CC = (D_nm_minus/(omega[i]-omega[m])); 
-				double coshcosh_minus = cosh(k_nm_minus*(zz+depth))/cosh(k_nm_minus*depth);
-				
-				// Diff terms
-				vsum2 += AA * CC * (k[i]*sin(thi)-k[m]*sin(thm)) * cos(phi_i-phi_m) * coshcosh_minus;
-			}					
-		}
-		vsum2_t += vsum2*freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);	
-	}
-	return vsum2_t;
+	return uvw2(t, xx, yy, zz).v;
 }
 
 /* Second order horizontal velocity V for a sinus wave */
@@ -1212,7 +1275,7 @@ double Irregular::v2_boost(double t, double xx, double yy, double zz) {
 	for (int i = 0; i < nfreq * ndir; i++) {
 		double vsum2 = 0;		
 		double thi = theta[i]+ (mtheta * PI / 180.);
-		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
+		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 	
 		// Diagonal terms
 		vsum2 += uvw2_diag[i] * sin(thi) * cos(2*phi_i) * cosh(2*k[i]*(zz+depth)) / cosh(2*k[i]*depth); 
@@ -1220,7 +1283,7 @@ double Irregular::v2_boost(double t, double xx, double yy, double zz) {
 		for (int m = i + 1; m < nfreq * ndir; m++) {
 			double thm = theta[m]+ (mtheta * PI / 180.);
 			
-			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
+			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t - kUt(m, t) + omega[m] * tofmax + phase[m];
 
 			double gamma_nm = cos(thi - thm);
 			double k_nm_plus = sqrt(k[i] * k[i] + k[m] * k[m] + (2. * k[i] * k[m] * gamma_nm));
@@ -1237,64 +1300,9 @@ double Irregular::v2_boost(double t, double xx, double yy, double zz) {
 	return vsum2_t;
 }
 
-/* Second order vertical velocity component W for a sinus wave */
+/* Second-order vertical velocity W, pointwise (see u2). */
 double Irregular::w2(double t, double xx, double yy, double zz) {
-
-	//double eta1_t = 0;
-	double wsum2_t = 0;
-	//double kmax = *max_element(k.begin(), k.end());
-	//double kmin = *min_element(k.begin(), k.end());
-	for (int i = 0; i < nfreq * ndir; i++) {
-		double wsum2 = 0;
-		// Second order
-		double thi = theta[i]+ (mtheta * PI / 180.);
-		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
-		double Rn = k[i] * tanh(k[i] * depth);
-		double Rsn = sqrt(Rn);
-
-		// Diagonal terms
-		double D_nn_plus = ( 6.*Rsn*Rsn * (k[i] * k[i] - Rn * Rn))/(2.* Rsn* Rsn - k[i] * tanh(2*k[i] * depth));		
-		double AA = 0.25*(A[i] * g/ omega[i])*(A[i] * g / omega[i])*(D_nn_plus/(2*omega[i]));
-		wsum2 += AA* 2*k[i] * sin(2*phi_i) * sinh(2*k[i]*(zz+depth)) / cosh(2*k[i]*depth); 
-
-		for (int m = i + 1; m < nfreq * ndir; m++) {
-			double thm = theta[m]+ (mtheta * PI / 180.);
-			
-			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
-
-			double gamma_nm = cos(thi - thm);
-			double k_nm_plus = sqrt(k[i] * k[i] + k[m] * k[m] + (2. * k[i] * k[m] * gamma_nm));
-			double k_nm_minus = sqrt(k[i] * k[i] + k[m] * k[m] - (2. * k[i] * k[m] * gamma_nm));
-
-			double Rm = k[m] * tanh(k[m] * depth);
-
-			double Rsm = sqrt(Rm);
-			
-			double Rsnm2plus = pow(Rsn + Rsm, 2.);
-			double Rsnm2minus = pow(Rsn - Rsm, 2.);
-
-			double D_nm_plus = (2. * Rsnm2plus * (k[i] * k[m] * gamma_nm - Rn * Rm)) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth)) + 
-			((Rsn + Rsm) * (Rsn*(k[m]*k[m] - Rm * Rm) + Rsm*(k[i] * k[i] - Rn * Rn))) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth));
-
-			double D_nm_minus = (2. * Rsnm2minus * (k[i] * k[m] * gamma_nm + Rn * Rm)) / (Rsnm2minus - k_nm_minus * tanh(k_nm_minus * depth)) + ((Rsn - Rsm) * (-Rsn*(k[m]*k[m] - Rm * Rm) + Rsm*(k[i]*k[i] - Rn * Rn))) / (Rsnm2minus - k_nm_minus * tanh(k_nm_minus * depth));
-
-			double AA = 0.5*(A[i] * g / omega[i]) * (A[m] * g / omega[m]);
-			double BB = (D_nm_plus/(omega[i]+omega[m]));
-			
-			double sinhcosh_plus = sinh(k_nm_plus*(zz+depth))/cosh(k_nm_plus*depth);
-
-			// Sum term
-			wsum2 += AA * BB * k_nm_plus * sin(phi_i+phi_m) * sinhcosh_plus;	
-			if (k[i] != k[m]){
-				double CC = (D_nm_minus/(omega[i]-omega[m])); 
-				double sinhcosh_minus = sinh(k_nm_minus*(zz+depth))/cosh(k_nm_minus*depth);				
-				// Diff terms
-				wsum2 += AA * CC * k_nm_minus * sin(phi_i-phi_m) * sinhcosh_minus;
-			}
-		}
-		wsum2_t += wsum2*freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
-	}
-	return wsum2_t;
+	return uvw2(t, xx, yy, zz).w;
 }
 
 /* Second order vertical velocity component W for a sinus wave */
@@ -1307,7 +1315,7 @@ double Irregular::w2_boost(double t, double xx, double yy, double zz) {
 		double wsum2 = 0;
 		// Second order
 		double thi = theta[i]+ (mtheta * PI / 180.);
-		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
+		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + omega[i] * tofmax + phase[i];
 		
 
 		// Diagonal terms
@@ -1316,7 +1324,7 @@ double Irregular::w2_boost(double t, double xx, double yy, double zz) {
 
 		for (int m = i + 1; m < nfreq * ndir; m++) {
 			double thm = theta[m]+ (mtheta * PI / 180.);
-			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
+			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t - kUt(m, t) + omega[m] * tofmax + phase[m];
 
 			double gamma_nm = cos(thi - thm);
 			double k_nm_plus = sqrt(k[i] * k[i] + k[m] * k[m] + (2. * k[i] * k[m] * gamma_nm));
@@ -1338,79 +1346,16 @@ double Irregular::w2_boost(double t, double xx, double yy, double zz) {
 }
 
 
-/* Second order dynamic pressure */
-double Irregular::dp2(double t, double xx, double yy, double zz) {
-
-	double psum2_t = 0;
-	
-	for (int i = 0; i < nfreq * ndir; i++) {
-		double psum2 = 0;
-	
-		double thi = theta[i]+ (mtheta * PI / 180.);
-		double phi_i = k[i] * (cos(thi) * (xx - fpoint[0]) + sin(thi) * (yy - fpoint[1])) - omega[i] * t + omega[i] * tofmax + phase[i];
-		double Rn = k[i] * tanh(k[i] * depth);
-		double Rsn = sqrt(Rn);
-
-		// Diagonal terms
-		double D_nn_plus = ( 6.*Rsn*Rsn * (k[i] * k[i] - Rn * Rn))/(2.* Rsn* Rsn - k[i] * tanh(2*k[i] * depth));
-		double AA = 0.25*(A[i] * g/ omega[i])*(A[i] * g / omega[i])*(D_nn_plus/(2*omega[i]));
-		psum2 += AA*(2*omega[i]) * cos(2*phi_i) * cosh(2*k[i]*(zz+depth)) / cosh(2*k[i]*depth); // -d(phi2)/dt, diagonal
-
-		// Off-diagonals
-		for (int m = i + 1; m < nfreq * ndir; m++) {
-			double thm = theta[m]+ (mtheta * PI / 180.);
-			
-			double phi_m = k[m] * (cos(thm) * (xx - fpoint[0]) + sin(thm) * (yy - fpoint[1])) - omega[m] * t + omega[m] * tofmax + phase[m];
-
-			double gamma_nm = cos(thi - thm);
-			double k_nm_plus = sqrt(k[i] * k[i] + k[m] * k[m] + (2. * k[i] * k[m] * gamma_nm));
-			double k_nm_minus = sqrt(k[i] * k[i] + k[m] * k[m] - (2. * k[i] * k[m] * gamma_nm));
-
-			double Rm = k[m] * tanh(k[m] * depth);
-
-			double Rsm = sqrt(Rm);
-			
-			double Rsnm2plus = pow(Rsn + Rsm, 2.);
-			double Rsnm2minus = pow(Rsn - Rsm, 2.);
-
-			double D_nm_plus = (2. * Rsnm2plus * (k[i] * k[m] * gamma_nm - Rn * Rm)) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth)) + 
-			((Rsn + Rsm) * (Rsn*(k[m]*k[m] - Rm * Rm) + Rsm*(k[i] * k[i] - Rn * Rn))) / (Rsnm2plus - k_nm_plus * tanh(k_nm_plus * depth));
-
-			double D_nm_minus = (2. * Rsnm2minus * (k[i] * k[m] * gamma_nm + Rn * Rm)) / (Rsnm2minus - k_nm_minus * tanh(k_nm_minus * depth)) + ((Rsn - Rsm) * (-Rsn*(k[m]*k[m] - Rm * Rm) + Rsm*(k[i]*k[i] - Rn * Rn))) / (Rsnm2minus - k_nm_minus * tanh(k_nm_minus * depth));
-
-			double AA = 0.5*(A[i] * g / omega[i]) * (A[m] * g / omega[m]);
-			double BB = (D_nm_plus/(omega[i]+omega[m]));
-			double coshcosh_plus = cosh(k_nm_plus*(zz+depth))/cosh(k_nm_plus*depth);
-
-			// Sum terms
-			psum2 += AA * BB * (omega[i] + omega[m]) * cos(phi_i + phi_m) * coshcosh_plus; // -d(phi2)/dt, sum
-	
-			if (k[i] != k[m]){
-				double CC = (D_nm_minus/(omega[i]-omega[m])); 
-				double coshcosh_minus = cosh(k_nm_minus*(zz+depth))/cosh(k_nm_minus*depth);
-				
-				// Diff terms
-				psum2 += AA * CC * (omega[i]-omega[m]) * cos(phi_i-phi_m) * coshcosh_minus;
-			}	
-		}
-		psum2_t += psum2*freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
-	}
-
-	// Quadratic Bernoulli term -0.5*|grad(phi1)|^2, evaluated exactly from
-	// the first-order velocity sums (their per-component ramps included).
-	// This replaces earlier per-pair profile products that lacked both the
-	// component amplitudes and the phase dependence.
-	{
-		double u1v = u1(t, xx, yy, zz);
-		double v1v = v1(t, xx, yy, zz);
-		double w1v = w1(t, xx, yy, zz);
-		psum2_t -= 0.5 * (u1v * u1v + v1v * v1v + w1v * w1v);
-	}
-
-	// dp2 terms above were assembled without the density factor; dp1 includes rho,
-	// so multiply here to keep the second-order dynamic pressure dimensionally
-	// consistent (dynamic pressure = rho * [potential + kinetic terms]).
-	return rho * psum2_t;
+/* Second-order dynamic pressure, pointwise and lsgrid. Routed through uvw2()
+   so the pressure carries the same truncation as the velocities (it was the
+   only S&D field evaluated without the sum interaction limit). uvw2 returns
+   the potential and Bernoulli terms without the density factor; dp1 includes
+   rho, so it is applied here. dz (optional) receives d(dp2)/dz. */
+double Irregular::dp2(double t, double xx, double yy, double zz, double* dz) {
+	UVWP d2;
+	const UVWP U2 = uvw2(t, xx, yy, zz, dz ? &d2 : nullptr);
+	if (dz) *dz = rho * d2.p;
+	return rho * U2.p;
 }
 
 void Irregular::rebuild_component_cache()
@@ -1425,6 +1370,7 @@ void Irregular::rebuild_component_cache()
     ag_over_om_cache.resize(N);
     cosh2kd_cache.resize(N);
     phase0_cache.resize(N);
+    if ((int)kU.size() != N) rebuild_doppler();
 
     kmax_cache = 0.0;
 
@@ -1544,7 +1490,7 @@ void Irregular::rebuild_pair_cache()
                     + (Rni + Rnm);
 
                 entry.has_plus = true;
-                entry.kmax_plus = ((ki + km) <= kmax_cache);
+                entry.kmax_plus = ((ki + km) <= sum_limit_k(kmax_cache));
                 entry.D_nm_plus = D_nm_plus;
                 entry.alpha_nm_plus = alpha_nm_plus;
 
@@ -1630,7 +1576,7 @@ void Irregular::fact_build_uvw(FactCoeffs& c, double t)
 
     std::vector<std::complex<double>> E(N);
     for (int i = 0; i < N; ++i) {
-        const double psi = -omega[i] * t + phase0_cache[i];
+        const double psi = -omega[i] * t - kUt(i, t) + phase0_cache[i];
         E[i] = std::complex<double>(std::cos(psi), std::sin(psi));
     }
 
@@ -1692,7 +1638,7 @@ void Irregular::fact_build_uvw(FactCoeffs& c, double t)
    O(n_bins) for the oscillatory part + O(N) for the phase-free quadratic
    pressure terms (which are products of first-order profile sums). */
 UVWP Irregular::uvw2_factored_eval(const FactCoeffs& c, double xx,
-                                   double yy, double zz)
+                                   double yy, double zz, UVWP* dz)
 {
     const int N = nfreq * ndir;
     const double zpd = zz + depth;
@@ -1713,6 +1659,7 @@ UVWP Irregular::uvw2_factored_eval(const FactCoeffs& c, double xx,
     double e1 = 1.0, e2 = 1.0, e3 = 1.0;
 
     double u = 0.0, w = 0.0, p = 0.0;
+    double uz = 0.0, wz = 0.0, pz = 0.0; // d/dz: CR' = a SR, SR' = a CR, a = j dk
     for (int j = 0; j < fact_nbins; ++j) {
         const double CR = (e1 + e2) / (1.0 + e3);
         const double SR = (e1 - e2) / (1.0 + e3);
@@ -1725,27 +1672,32 @@ UVWP Irregular::uvw2_factored_eval(const FactCoeffs& c, double xx,
         u += reQk * CR;
         w += reQw * SR;
         p += reQp * CR;
+        const double a = j * fact_dk;
+        uz += reQk * a * SR;
+        wz += reQw * a * CR;
+        pz += reQp * a * SR;
         Ej *= rot;
         e1 *= g1; e2 *= g2; e3 *= g3;
     }
 
     // quadratic Bernoulli term -0.5*|grad(phi1)|^2 from the first-order
-    // velocity sums (O(N), exact; per-component ramps included in u1/v1/w1)
+    // velocity sums (O(N), exact; per-component ramps included in uvw1)
     const double cth0 = cth_cache[0];
     const double sth0 = sth_cache[0];
     {
         // the caller's time is the entry's time level
         const double t = c.t;
-        const double u1v = u1(t, xx, yy, zz);
-        const double v1v = v1(t, xx, yy, zz);
-        const double w1v = w1(t, xx, yy, zz);
-        p -= 0.5 * (u1v * u1v + v1v * v1v + w1v * w1v);
+        UVWP d1;
+        const UVWP U1 = uvw1(t, xx, yy, zz, &d1);
+        p -= 0.5 * (U1.u * U1.u + U1.v * U1.v + U1.w * U1.w);
+        pz -= U1.u * d1.u + U1.v * d1.v + U1.w * d1.w;
     }
 
+    if (dz) { dz->u = cth0 * uz; dz->v = sth0 * uz; dz->w = wz; dz->p = pz; }
     return { cth0 * u, sth0 * u, w, p };
 }
 
-UVWP Irregular::uvw2(double t, double xx, double yy, double zz)
+UVWP Irregular::uvw2(double t, double xx, double yy, double zz, UVWP* dz)
 {
     const int N = nfreq * ndir;
     const double dxp = xx - fpoint[0];
@@ -1768,7 +1720,7 @@ UVWP Irregular::uvw2(double t, double xx, double yy, double zz)
         }
         if (fact_ok) {
             auto c = fact_get(t, true);
-            return uvw2_factored_eval(*c, xx, yy, zz);
+            return uvw2_factored_eval(*c, xx, yy, zz, dz);
         }
     }
 
@@ -1780,13 +1732,15 @@ UVWP Irregular::uvw2(double t, double xx, double yy, double zz)
     double vsum2_t = 0.0;
     double wsum2_t = 0.0;
     double psum2_t = 0.0;
+    // d/dz accumulators: coshcosh' = k sinhcosh and sinhcosh' = k coshcosh
+    double uz = 0.0, vz = 0.0, wz = 0.0, pz = 0.0;
 
     std::vector<double> cphi(N), sphi(N), ramp(N);
 
     for (int i = 0; i < N; ++i) {
         const double ph =
             k[i] * (cth_cache[i] * dxp + sth_cache[i] * dyp)
-            - omega[i] * t
+            - omega[i] * t - kUt(i, t)
             + phase0_cache[i];
 
         cphi[i] = std::cos(ph);
@@ -1820,18 +1774,22 @@ UVWP Irregular::uvw2(double t, double xx, double yy, double zz)
         const double coshcosh_diag = std::cosh(2.0 * ki * zpd) / cosh2kd_cache[i];
         const double sinhcosh_diag = std::sinh(2.0 * ki * zpd) / cosh2kd_cache[i];
 
-        double u = 0.0, v = 0.0, w = 0.0, p = 0.0;
-
-        u += AA_diag * (2.0 * ki * cti) * cos_2phi_i * coshcosh_diag;
-        v += AA_diag * (2.0 * ki * sti) * cos_2phi_i * coshcosh_diag;
-        w += AA_diag * (2.0 * ki) * sin_2phi_i * sinhcosh_diag;
-        p += AA_diag * (2.0 * oi) * cos_2phi_i * coshcosh_diag;
-
         const double ri = ramp[i];
-        usum2_t += u * ri;
-        vsum2_t += v * ri;
-        wsum2_t += w * ri;
-        psum2_t += p * ri;
+        const double au = AA_diag * (2.0 * ki * cti) * cos_2phi_i * ri;
+        const double av = AA_diag * (2.0 * ki * sti) * cos_2phi_i * ri;
+        const double aw = AA_diag * (2.0 * ki) * sin_2phi_i * ri;
+        const double ap = AA_diag * (2.0 * oi) * cos_2phi_i * ri;
+
+        usum2_t += au * coshcosh_diag;
+        vsum2_t += av * coshcosh_diag;
+        wsum2_t += aw * sinhcosh_diag;
+        psum2_t += ap * coshcosh_diag;
+
+        const double kk = 2.0 * ki;
+        uz += au * kk * sinhcosh_diag;
+        vz += av * kk * sinhcosh_diag;
+        wz += aw * kk * coshcosh_diag;
+        pz += ap * kk * sinhcosh_diag;
     }
 
     // pair terms
@@ -1860,10 +1818,19 @@ UVWP Irregular::uvw2(double t, double xx, double yy, double zz)
             const double coshcosh_plus = std::cosh(pair.k_nm_plus * zpd) / denom;
             const double sinhcosh_plus = std::sinh(pair.k_nm_plus * zpd) / denom;
 
-            usum2_t += AA * BB * (ki * cti + km * ctm) * cos_phi_plus * coshcosh_plus * ri;
-            vsum2_t += AA * BB * (ki * sti + km * stm) * cos_phi_plus * coshcosh_plus * ri;
-            wsum2_t += AA * BB * pair.k_nm_plus * sin_phi_plus * sinhcosh_plus * ri;
-            psum2_t += AA * BB * (oi + om) * cos_phi_plus * coshcosh_plus * ri;
+            const double au = AA * BB * (ki * cti + km * ctm) * cos_phi_plus * ri;
+            const double av = AA * BB * (ki * sti + km * stm) * cos_phi_plus * ri;
+            const double aw = AA * BB * pair.k_nm_plus * sin_phi_plus * ri;
+            const double ap = AA * BB * (oi + om) * cos_phi_plus * ri;
+            usum2_t += au * coshcosh_plus;
+            vsum2_t += av * coshcosh_plus;
+            wsum2_t += aw * sinhcosh_plus;
+            psum2_t += ap * coshcosh_plus;
+            const double kk = pair.k_nm_plus;
+            uz += au * kk * sinhcosh_plus;
+            vz += av * kk * sinhcosh_plus;
+            wz += aw * kk * coshcosh_plus;
+            pz += ap * kk * sinhcosh_plus;
         }
 
         if (pair.has_minus) {
@@ -1875,22 +1842,32 @@ UVWP Irregular::uvw2(double t, double xx, double yy, double zz)
             const double coshcosh_minus = std::cosh(pair.k_nm_minus * zpd) / denom;
             const double sinhcosh_minus = std::sinh(pair.k_nm_minus * zpd) / denom;
 
-            usum2_t += AA * CC * (ki * cti - km * ctm) * cos_phi_minus * coshcosh_minus * ri;
-            vsum2_t += AA * CC * (ki * sti - km * stm) * cos_phi_minus * coshcosh_minus * ri;
-            wsum2_t += AA * CC * pair.k_nm_minus * sin_phi_minus * sinhcosh_minus * ri;
-            psum2_t += AA * CC * (oi - om) * cos_phi_minus * coshcosh_minus * ri;
+            const double au = AA * CC * (ki * cti - km * ctm) * cos_phi_minus * ri;
+            const double av = AA * CC * (ki * sti - km * stm) * cos_phi_minus * ri;
+            const double aw = AA * CC * pair.k_nm_minus * sin_phi_minus * ri;
+            const double ap = AA * CC * (oi - om) * cos_phi_minus * ri;
+            usum2_t += au * coshcosh_minus;
+            vsum2_t += av * coshcosh_minus;
+            wsum2_t += aw * sinhcosh_minus;
+            psum2_t += ap * coshcosh_minus;
+            const double kk = pair.k_nm_minus;
+            uz += au * kk * sinhcosh_minus;
+            vz += av * kk * sinhcosh_minus;
+            wz += aw * kk * coshcosh_minus;
+            pz += ap * kk * sinhcosh_minus;
         }
     }
 
     // quadratic Bernoulli term -0.5*|grad(phi1)|^2 from the first-order
-    // velocity sums (per-component ramps included in u1/v1/w1)
+    // velocity sums (per-component ramps included in uvw1)
     {
-        const double u1v = u1(t, xx, yy, zz);
-        const double v1v = v1(t, xx, yy, zz);
-        const double w1v = w1(t, xx, yy, zz);
-        psum2_t -= 0.5 * (u1v * u1v + v1v * v1v + w1v * w1v);
+        UVWP d1;
+        const UVWP U1 = uvw1(t, xx, yy, zz, &d1);
+        psum2_t -= 0.5 * (U1.u * U1.u + U1.v * U1.v + U1.w * U1.w);
+        pz -= U1.u * d1.u + U1.v * d1.v + U1.w * d1.w;
     }
 
+    if (dz) { dz->u = uz; dz->v = vz; dz->w = wz; dz->p = pz; }
     return {usum2_t, vsum2_t, wsum2_t, psum2_t};
 }
 
@@ -1906,7 +1883,7 @@ double Irregular::dp1(double t, double xx, double yy, double zz) {
 		phi = omega[i] * tofmax + phase[i];
 		psum += A[i] * rho * g * (cosh(k[i] * (zz + depth)) / cosh(k[i] * depth)) 
 			* cos(k[i] * (cos(theta[i] + (mtheta * PI / 180.)) * (xx - fpoint[0]) + sin(theta[i] 
-				+ (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi)*
+				+ (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 				freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 
@@ -1924,7 +1901,7 @@ double Irregular::phi1_dxdz(double t, double xx, double yy) {
 		phi = omega[i] * tofmax + phase[i];
 		usum += cos(theta[i] + (mtheta * PI / 180.)) * A[i] * omega[i] * k[i] 
 			* cos(k[i] * (cos(theta[i] + (mtheta * PI / 180.)) * (xx - fpoint[0]) + sin(theta[i] 
-				+ (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi)*
+				+ (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 				freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 	return usum;
@@ -1941,7 +1918,7 @@ double Irregular::dp1_dz(double t, double xx, double yy) {
 		phi = omega[i] * tofmax + phase[i];
 		psum +=  A[i] * rho * g * k[i] 
 			* cos(k[i] * (cos(theta[i] + (mtheta * PI / 180.)) * (xx - fpoint[0]) + sin(theta[i] 
-				+ (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi)*
+				+ (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 				freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 	return psum;
@@ -1959,7 +1936,7 @@ double Irregular::phi1_dydz(double t, double xx, double yy) {
 		phi = omega[i] * tofmax + phase[i];
 		vsum += sin(theta[i] + (mtheta * PI / 180.)) * A[i] * omega[i] * k[i] 
 			* cos(k[i] * (cos(theta[i] + (mtheta * PI / 180.)) * (xx - fpoint[0]) + sin(theta[i] 
-				+ (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi)*
+				+ (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 				freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 	return vsum;
@@ -1977,7 +1954,7 @@ double Irregular::phi1_dzdz(double t, double xx, double yy) {
 		phi = omega[i] * tofmax + phase[i];
 		wsum += A[i] * omega[i] * k[i] * (cosh(k[i] * depth) / sinh(k[i] 
 			* depth)) * sin(k[i] * (cos(theta[i] + (mtheta * PI / 180.)) * (xx - fpoint[0]) 
-				+ sin(theta[i] + (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t + phi)*
+				+ sin(theta[i] + (mtheta * PI / 180.)) * (yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 				freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 	return wsum;
@@ -1995,7 +1972,7 @@ double Irregular::phi1_pot(double t, double xx, double yy, double zz) {
 		phi = omega[i] * tofmax + phase[i];
 		phisum += A[i] * (omega[i] / k[i]) * (cosh(k[i] * (zz + depth)) / sinh(k[i] * depth))*sin(k[i] 
 		* (cos(theta[i] + (mtheta*PI / 180.))*(xx - fpoint[0]) + sin(theta[i] + (mtheta*PI / 180.))*
-		(yy - fpoint[1])) - omega[i] * t + phi)*
+		(yy - fpoint[1])) - omega[i] * t - kUt(i, t) + phi)*
 				freq_ramp(t,freq_ramptime[i],freq_starttime[i], freq_duration[i]);
 	}
 
@@ -2286,6 +2263,16 @@ void Irregular::print_spectral_parameters() {
 	std::cout << "Mean period Tm:(sec, from m0 and m1)" << t1 << std::endl;
 	std::cout << "Spectral peak period (sec):" << tp << std::endl;
 	std::cout << "Mean phase speed (m/s, based on Tm):" << phase_speed(1) << std::endl;
+	if (has_current()) {
+		double kUmax = 0.;
+		for (size_t i = 0; i < kU.size(); ++i)
+			kUmax = std::max(kUmax, std::fabs(kU[i]) / omega[i]);
+		std::cout << "Uniform current U = (" << Ux << ", " << Uy << ") m/s"
+			<< (current_explicit ? "" : " (footprint mean of [current data])")
+			<< ": components Doppler shifted, omega_abs = sigma + k.U; "
+			<< "largest |k.U|/sigma = " << kUmax
+			<< ". The periods above are intrinsic (moving frame)." << std::endl;
+	}
 	std::cout << "----------------------------------------------------------------" << std::endl;
 
 
@@ -2338,7 +2325,7 @@ double Irregular::u_smit(double t, double xx, double yy, double zz) {
 	double u1_val = 0.0;
 	for (int i = 0; i < N; i++) {
 		double phi = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		u1_val += A[i] * g * k[i] / omega[i] * profileX_s(i, zz, eta_val)
 			* cth_cache[i] * cos(phi) * fr;
@@ -2355,7 +2342,7 @@ double Irregular::u_smit(double t, double xx, double yy, double zz) {
 	// Diagonal terms (self-interaction: component i with itself)
 	for (int i = 0; i < N; i++) {
 		double phi_i = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		double ki = k[i], oi = omega[i];
 		double AA = A[i] * A[i] * fr * fr;
@@ -2400,9 +2387,9 @@ double Irregular::u_smit(double t, double xx, double yy, double zz) {
 		const double oi = omega[i], om = omega[m];
 
 		double phi_i = ki * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- oi * t + phase0_cache[i];
+			- oi * t - kUt(i, t) + phase0_cache[i];
 		double phi_m = km * (cth_cache[m] * (xx - fpoint[0]) + sth_cache[m] * (yy - fpoint[1]))
-			- om * t + phase0_cache[m];
+			- om * t - kUt(m, t) + phase0_cache[m];
 		double fr_i = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		double fr_m = freq_ramp(t, freq_ramptime[m], freq_starttime[m], freq_duration[m]);
 		double AA = Ai * Am * fr_i * fr_m;
@@ -2458,7 +2445,7 @@ double Irregular::u_smit(double t, double xx, double yy, double zz) {
 		double eta_x = 0.0, phi_s = 0.0;
 		for (int n = 0; n < N; n++) {
 			double phi_n = k[n] * (cth_cache[n] * (xx - fpoint[0]) + sth_cache[n] * (yy - fpoint[1]))
-				- omega[n] * t + phase0_cache[n];
+				- omega[n] * t - kUt(n, t) + phase0_cache[n];
 			double fr = freq_ramp(t, freq_ramptime[n], freq_starttime[n], freq_duration[n]);
 			double sphi = sin(phi_n);
 			eta_x += -A[n] * k[n] * cth_cache[n] * sphi * fr;                       // ∂η₁/∂x
@@ -2489,7 +2476,7 @@ double Irregular::v_smit(double t, double xx, double yy, double zz) {
 	double v1_val = 0.0;
 	for (int i = 0; i < N; i++) {
 		double phi = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		v1_val += A[i] * g * k[i] / omega[i] * profileX_s(i, zz, eta_val)
 			* sth_cache[i] * cos(phi) * fr;
@@ -2505,7 +2492,7 @@ double Irregular::v_smit(double t, double xx, double yy, double zz) {
 	// Diagonal terms
 	for (int i = 0; i < N; i++) {
 		double phi_i = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		double ki = k[i], oi = omega[i];
 		double AA = A[i] * A[i] * fr * fr;
@@ -2542,9 +2529,9 @@ double Irregular::v_smit(double t, double xx, double yy, double zz) {
 		const double oi = omega[i], om = omega[m];
 
 		double phi_i = ki * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- oi * t + phase0_cache[i];
+			- oi * t - kUt(i, t) + phase0_cache[i];
 		double phi_m = km * (cth_cache[m] * (xx - fpoint[0]) + sth_cache[m] * (yy - fpoint[1]))
-			- om * t + phase0_cache[m];
+			- om * t - kUt(m, t) + phase0_cache[m];
 		double fr_i = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		double fr_m = freq_ramp(t, freq_ramptime[m], freq_starttime[m], freq_duration[m]);
 		double AA = Ai * Am * fr_i * fr_m;
@@ -2588,7 +2575,7 @@ double Irregular::v_smit(double t, double xx, double yy, double zz) {
 		double eta_y = 0.0, phi_s = 0.0;
 		for (int n = 0; n < N; n++) {
 			double phi_n = k[n] * (cth_cache[n] * (xx - fpoint[0]) + sth_cache[n] * (yy - fpoint[1]))
-				- omega[n] * t + phase0_cache[n];
+				- omega[n] * t - kUt(n, t) + phase0_cache[n];
 			double fr = freq_ramp(t, freq_ramptime[n], freq_starttime[n], freq_duration[n]);
 			double sphi = sin(phi_n);
 			eta_y += -A[n] * k[n] * sth_cache[n] * sphi * fr;                   // ∂η₁/∂y
@@ -2624,7 +2611,7 @@ double Irregular::w_smit(double t, double xx, double yy, double zz) {
 	double phi_s = 0.0;
 	for (int i = 0; i < N; i++) {
 		double phi = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		phi_s += (g * A[i] / omega[i]) * k[i] * depth
 			* profileZ_s(i, zz, eta_val) * sin(phi) * fr;
@@ -2639,7 +2626,7 @@ double Irregular::w_smit(double t, double xx, double yy, double zz) {
 	// Diagonal terms
 	for (int i = 0; i < N; i++) {
 		double phi_i = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		double ki = k[i], oi = omega[i];
 		double AA = A[i] * A[i] * fr * fr;
@@ -2668,9 +2655,9 @@ double Irregular::w_smit(double t, double xx, double yy, double zz) {
 		const double oi = omega[i], om = omega[m];
 
 		double phi_i = ki * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- oi * t + phase0_cache[i];
+			- oi * t - kUt(i, t) + phase0_cache[i];
 		double phi_m = km * (cth_cache[m] * (xx - fpoint[0]) + sth_cache[m] * (yy - fpoint[1]))
-			- om * t + phase0_cache[m];
+			- om * t - kUt(m, t) + phase0_cache[m];
 		double fr_i = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		double fr_m = freq_ramp(t, freq_ramptime[m], freq_starttime[m], freq_duration[m]);
 		double AA = Ai * Am * fr_i * fr_m;
@@ -2718,7 +2705,7 @@ double Irregular::dp1_smit(double t, double xx, double yy, double zz) {
 	double dp1_val = 0.0;
 	for (int i = 0; i < N; i++) {
 		double phi = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		dp1_val += A[i] * rho * g * profileX_s(i, zz, eta_val) * cos(phi) * fr;
 	}
@@ -2739,7 +2726,7 @@ double Irregular::dp_smit(double t, double xx, double yy, double zz) {
 	double dp1_val = 0.0;
 	for (int i = 0; i < N; i++) {
 		double phi = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		dp1_val += A[i] * rho * g * profileX_s(i, zz, eta_val) * cos(phi) * fr;
 	}
@@ -2761,7 +2748,7 @@ double Irregular::dp_smit(double t, double xx, double yy, double zz) {
 	// Diagonal terms
 	for (int i = 0; i < N; i++) {
 		double phi_i = k[i] * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- omega[i] * t + phase0_cache[i];
+			- omega[i] * t - kUt(i, t) + phase0_cache[i];
 		double fr = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		double ki = k[i], oi = omega[i];
 		double AA = A[i] * A[i] * fr * fr;
@@ -2795,9 +2782,9 @@ double Irregular::dp_smit(double t, double xx, double yy, double zz) {
 		const double oi = omega[i], om = omega[m];
 
 		double phi_i = ki * (cth_cache[i] * (xx - fpoint[0]) + sth_cache[i] * (yy - fpoint[1]))
-			- oi * t + phase0_cache[i];
+			- oi * t - kUt(i, t) + phase0_cache[i];
 		double phi_m = km * (cth_cache[m] * (xx - fpoint[0]) + sth_cache[m] * (yy - fpoint[1]))
-			- om * t + phase0_cache[m];
+			- om * t - kUt(m, t) + phase0_cache[m];
 		double fr_i = freq_ramp(t, freq_ramptime[i], freq_starttime[i], freq_duration[i]);
 		double fr_m = freq_ramp(t, freq_ramptime[m], freq_starttime[m], freq_duration[m]);
 		double AA = Ai * Am * fr_i * fr_m;
@@ -2840,7 +2827,7 @@ double Irregular::dp_smit(double t, double xx, double yy, double zz) {
 	double eta_t = 0.0, phi_s1 = 0.0, u1v = 0.0, v1v = 0.0;
 	for (int n = 0; n < N; n++) {
 		double phi_n = k[n] * (cth_cache[n] * (xx - fpoint[0]) + sth_cache[n] * (yy - fpoint[1]))
-			- omega[n] * t + phase0_cache[n];
+			- omega[n] * t - kUt(n, t) + phase0_cache[n];
 		double fr = freq_ramp(t, freq_ramptime[n], freq_starttime[n], freq_duration[n]);
 		double cphi = cos(phi_n), sphi = sin(phi_n);
 		eta_t += A[n] * omega[n] * sphi * fr;                              // ∂η₁/∂t

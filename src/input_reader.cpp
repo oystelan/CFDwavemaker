@@ -29,6 +29,7 @@
 #include "sigma_fft.h"
 #include "mpi_utils.h"
 #include "Utils.h"
+#include "current.h"
 
 #if defined(SWD_enable)
 #include "SpectralWaveData.h"
@@ -47,6 +48,7 @@ extern FentonStream fenton;
 extern Wavemaker wavemaker;
 extern lsGridSpline sgrids;
 extern Ramp ramp;
+extern Current current;
 #if defined(SWD_enable)
 extern SpectralWaveData* swd;
 #endif
@@ -232,9 +234,15 @@ void parse_wave_type(const Section& s) {
 		inputdata.wavetype_base = 51;
 		cfdwm_mpi::out() << "Slope of water. Water at rest" << std::endl;
 	}
+	else if (!lineA.compare("none")) {
+		// no waves: every wave kinematics path returns 0. For current-only
+		// runs ([general input data] + [current data], optionally [seabed]).
+		inputdata.wavetype_base = 61;
+		cfdwm_mpi::out() << "No waves (wave kinematics identically zero)" << std::endl;
+	}
 	else {
 		fatal("INPUTFILE ERROR: Unknown wave type specified. Valid "
-			"alternatives are: irregular, regular, piston, swd, vtk, slope.");
+			"alternatives are: irregular, regular, piston, swd, vtk, slope, none.");
 	}
 	for (size_t i = 1; i < s.lines.size(); i++)
 		warn_unknown(s.name, s.lines[i]);
@@ -325,24 +333,51 @@ void parse_ramps(const Section& s) {
 	cfdwm_mpi::out() << "------" << std::endl;
 	ramp.ramp_init = true;
 	double v[2];
+	// A ramp is a linear blend between its start and end: a zero-length
+	// ramp divides 0 by 0 and every kinematic call returns NaN at that
+	// instant (or position); a reversed one never reaches 1. Refuse both.
+	auto check_ramp = [&s](const char* key, double start, double end,
+			const char* unit) {
+		if (end == start)
+			fatal(std::string("INPUTFILE ERROR: ") + s.name + " " + key
+				+ ": start and end are both " + std::to_string(start) + " "
+				+ unit + ". A ramp needs end > start; remove the keyword "
+				"for no ramp.");
+		if (end < start)
+			fatal(std::string("INPUTFILE ERROR: ") + s.name + " " + key
+				+ ": end (" + std::to_string(end) + " " + unit
+				+ ") is before start (" + std::to_string(start) + " " + unit
+				+ "). Give the values as <start> <end> with end > start.");
+	};
+	// time ramps per part (v3.8.2): the plain keyword applies to the waves
+	// and the current, the _wave / _current forms to one part only
+	auto time_ramp = [&](const std::string& lineA, const char* key, bool& given,
+			double& start, double& end, const char* what) {
+		parse_values(lineA, s.name.c_str(), v, 2);
+		check_ramp(key, v[0], v[1], "s");
+		given = true;
+		start = v[0];
+		end = v[1];
+		cfdwm_mpi::out() << key << " (" << what << ") -- starttime: " << start
+			<< " sec, endtime: " << end << " sec." << std::endl;
+	};
 	for (const std::string& lineA : s.lines) {
 		const std::string key = first_token(lineA);
-		if (key == "time_rampup") {
-			parse_values(lineA, s.name.c_str(), v, 2);
-			ramp.ramp_init_time_up = true;
-			ramp.time_rampup_start = v[0];
-			ramp.time_rampup_end = v[1];
-			cfdwm_mpi::out() << "time-rampup -- starttime: " << ramp.time_rampup_start << " sec, endtime: " << ramp.time_rampup_end << " sec." << std::endl;
-		}
-		else if (key == "time_rampdown") {
-			parse_values(lineA, s.name.c_str(), v, 2);
-			ramp.ramp_init_time_down = true;
-			ramp.time_rampdown_start = v[0];
-			ramp.time_rampdown_end = v[1];
-			cfdwm_mpi::out() << "time-rampdown -- starttime: " << ramp.time_rampdown_start << " sec, endtime: " << ramp.time_rampdown_end << " sec." << std::endl;
-		}
+		if (key == "time_rampup")
+			time_ramp(lineA, "time_rampup", ramp.plain_up, ramp.plain_up_start, ramp.plain_up_end, "waves and current");
+		else if (key == "time_rampdown")
+			time_ramp(lineA, "time_rampdown", ramp.plain_down, ramp.plain_down_start, ramp.plain_down_end, "waves and current");
+		else if (key == "time_rampup_wave")
+			time_ramp(lineA, "time_rampup_wave", ramp.wave_up_given, ramp.wave_up_start, ramp.wave_up_end, "waves only");
+		else if (key == "time_rampdown_wave")
+			time_ramp(lineA, "time_rampdown_wave", ramp.wave_down_given, ramp.wave_down_start, ramp.wave_down_end, "waves only");
+		else if (key == "time_rampup_current")
+			time_ramp(lineA, "time_rampup_current", ramp.cur_up_given, ramp.cur_up_start, ramp.cur_up_end, "current only");
+		else if (key == "time_rampdown_current")
+			time_ramp(lineA, "time_rampdown_current", ramp.cur_down_given, ramp.cur_down_start, ramp.cur_down_end, "current only");
 		else if (key == "x_rampup") {
 			parse_values(lineA, s.name.c_str(), v, 2);
+			check_ramp("x_rampup", v[0], v[1], "m");
 			ramp.ramp_init_x_up = true;
 			ramp.x_rampup_start = v[0];
 			ramp.x_rampup_end = v[1];
@@ -350,6 +385,7 @@ void parse_ramps(const Section& s) {
 		}
 		else if (key == "x_rampdown") {
 			parse_values(lineA, s.name.c_str(), v, 2);
+			check_ramp("x_rampdown", v[0], v[1], "m");
 			ramp.ramp_init_x_down = true;
 			ramp.x_rampdown_start = v[0];
 			ramp.x_rampdown_end = v[1];
@@ -357,6 +393,7 @@ void parse_ramps(const Section& s) {
 		}
 		else if (key == "y_rampup") {
 			parse_values(lineA, s.name.c_str(), v, 2);
+			check_ramp("y_rampup", v[0], v[1], "m");
 			ramp.ramp_init_y_up = true;
 			ramp.y_rampup_start = v[0];
 			ramp.y_rampup_end = v[1];
@@ -364,6 +401,7 @@ void parse_ramps(const Section& s) {
 		}
 		else if (key == "y_rampdown") {
 			parse_values(lineA, s.name.c_str(), v, 2);
+			check_ramp("y_rampdown", v[0], v[1], "m");
 			ramp.ramp_init_y_down = true;
 			ramp.y_rampdown_start = v[0];
 			ramp.y_rampdown_end = v[1];
@@ -373,6 +411,19 @@ void parse_ramps(const Section& s) {
 			warn_unknown(s.name, lineA);
 		}
 	}
+	ramp.resolve();
+	auto show = [](const char* what, bool up, double u0, double u1, bool down, double d0, double d1) {
+		cfdwm_mpi::out() << what << " time ramp: ";
+		if (!up && !down) { cfdwm_mpi::out() << "none" << std::endl; return; }
+		if (up) cfdwm_mpi::out() << "up " << u0 << " -> " << u1 << " s";
+		if (up && down) cfdwm_mpi::out() << ", ";
+		if (down) cfdwm_mpi::out() << "down " << d0 << " -> " << d1 << " s";
+		cfdwm_mpi::out() << std::endl;
+	};
+	show("waves", ramp.ramp_init_time_up, ramp.time_rampup_start, ramp.time_rampup_end,
+		ramp.ramp_init_time_down, ramp.time_rampdown_start, ramp.time_rampdown_end);
+	show("current", ramp.cur_time_up, ramp.cur_rampup_start, ramp.cur_rampup_end,
+		ramp.cur_time_down, ramp.cur_rampdown_start, ramp.cur_rampdown_end);
 }
 
 void parse_irregular(const Section& s) {
@@ -431,12 +482,56 @@ void parse_irregular(const Section& s) {
 			irregular.dw_cutoff = parse_value<double>(lineA, s.name.c_str());
 			cfdwm_mpi::out() << "Second order high-frequency cut-off set to: " << irregular.dw_cutoff << std::endl;
 		}
+		else if (key == "sum_interaction_limit") {
+			// auto: k_i + k_m <= largest k of the set (default); off: every
+			// pair; a number: that wavenumber [rad/m]
+			std::string v = parse_string(lineA, s.name.c_str());
+			if (v == "auto") irregular.sum_limit = -1.;
+			else if (v == "off") irregular.sum_limit = 0.;
+			else {
+				irregular.sum_limit = parse_value<double>(lineA, s.name.c_str());
+				if (!(irregular.sum_limit > 0.))
+					fatal("INPUTFILE ERROR: [wave input irregular] 'sum_interaction_limit' "
+						"expects auto, off or a wavenumber > 0 (line: \"" + lineA + "\").");
+			}
+			cfdwm_mpi::out() << "Second order sum-interaction limit (Sharma & Dean cross pairs, k_i + k_m <= limit): "
+				<< (irregular.sum_limit < 0. ? "auto (largest wavenumber of the set)"
+					: irregular.sum_limit == 0. ? "off (every pair)" : v + " rad/m") << std::endl;
+		}
 		else if (key == "equal_dk") {
 			irregular.equal_dk = (parse_value<int>(lineA, s.name.c_str()) != 0);
 			if (irregular.equal_dk) {
 				cfdwm_mpi::out() << "Components declared on an equal-dk wavenumber grid: "
 					<< "factorized second-order evaluation will be used if applicable." << std::endl;
 			}
+		}
+		else if (key == "current") {
+			// uniform, depth-independent current vector in the domain frame
+			// (the same frame as the kinematics; 'mtheta' does not rotate it)
+			double U[2];
+			parse_values(lineA, s.name.c_str(), U, 2);
+			irregular.Ux = U[0];
+			irregular.Uy = U[1];
+			irregular.current_explicit = true;
+			cfdwm_mpi::out() << "Uniform current U = (" << U[0] << ", " << U[1]
+				<< ") m/s: the components are Doppler shifted (Galilean "
+				"transformation of the second-order solution) and U is added "
+				"to the horizontal velocity." << std::endl;
+		}
+		else if (key == "current_omega") {
+			// how the OMEGA column is read when a current is present
+			std::string v = parse_string(lineA, s.name.c_str());
+			if (!v.compare(0, 3, "abs")) irregular.omega_absolute = true;
+			else if (!v.compare(0, 3, "int")) irregular.omega_absolute = false;
+			else
+				fatal("INPUTFILE ERROR: 'current_omega' under [wave input "
+					"irregular] expects absolute or intrinsic (line: \""
+					+ lineA + "\").");
+			cfdwm_mpi::out() << "current_omega: " << (irregular.omega_absolute
+				? "absolute (fixed observer, k solved from the Doppler-shifted "
+				  "dispersion relation)"
+				: "intrinsic (moving frame, k from the still-water dispersion "
+				  "relation)") << std::endl;
 		}
 		else if (key == "bandwidth") {
 			std::string v = parse_string(lineA, s.name.c_str());
@@ -760,6 +855,11 @@ void parse_seabed(const Section& s) {
 			cfdwm_mpi::out() << "seabed surface file: "
 				<< inputdata.seabed_file << std::endl;
 		}
+		else if (key == "crop_margin") {
+			inputdata.seabed_crop_margin = parse_value<double>(lineA, s.name.c_str());
+			cfdwm_mpi::out() << "seabed crop margin: " << inputdata.seabed_crop_margin
+				<< " m (added around the box given by wave_SetSeabedCrop)" << std::endl;
+		}
 		else if (key == "zshift") {
 			inputdata.seabed_zshift = parse_value<double>(lineA, s.name.c_str());
 			cfdwm_mpi::out() << "seabed zshift: " << inputdata.seabed_zshift
@@ -791,6 +891,121 @@ void parse_seabed(const Section& s) {
 			warn_unknown(s.name, lineA);
 		}
 	}
+}
+
+void parse_current(const Section& s) {
+	require_unique(inputdata.current_read, "[current data]");
+	cfdwm_mpi::out() << "---------------------------------------" << std::endl;
+	cfdwm_mpi::out() << "Current data (ocean-model netCDF file):" << std::endl;
+	cfdwm_mpi::out() << "---------------------------------------" << std::endl;
+	CurrentSettings& c = inputdata.current_set;
+	for (const std::string& lineA : s.lines) {
+		const std::string key = first_token(lineA);
+		if (key == "filename") {
+			c.filename = parse_string(lineA, s.name.c_str());
+			cfdwm_mpi::out() << "current file: " << c.filename << std::endl;
+		}
+		else if (key == "time_t0") {
+			c.time_t0 = parse_string(lineA, s.name.c_str());
+			cfdwm_mpi::out() << "simulation t = 0 at " << c.time_t0
+				<< " (yyyymmddHHMMSS, UTC)" << std::endl;
+		}
+		else if (key == "utm_zone") {
+			c.utm_zone = parse_value<int>(lineA, s.name.c_str());
+			c.utm_zone_set = true;
+			cfdwm_mpi::out() << "domain frame: UTM zone " << c.utm_zone << std::endl;
+		}
+		else if (key == "x_shift") {
+			c.x_shift = parse_value<double>(lineA, s.name.c_str());
+			cfdwm_mpi::out() << "x_shift: " << c.x_shift << " m (domain x = easting - x_shift)" << std::endl;
+		}
+		else if (key == "y_shift") {
+			c.y_shift = parse_value<double>(lineA, s.name.c_str());
+			cfdwm_mpi::out() << "y_shift: " << c.y_shift << " m (domain y = northing - y_shift)" << std::endl;
+		}
+		else if (key == "rotation") {
+			c.rotation = parse_value<double>(lineA, s.name.c_str());
+			cfdwm_mpi::out() << "rotation: " << c.rotation
+				<< " deg (domain x-axis from east, counter-clockwise)" << std::endl;
+		}
+		else if (key == "ramp") {
+			fatal("INPUTFILE ERROR: [current data] 'ramp' was moved to the [ramps] "
+				"section in v3.8.2: write 'time_rampup_current 0 " + std::string(
+				lineA.c_str() + 4) + "' there (or 'time_rampup', which ramps the "
+				"waves and the current together). The level is never ramped.");
+		}
+		else if (key == "level_shift") {
+			c.level_shift = parse_value<double>(lineA, s.name.c_str());
+			cfdwm_mpi::out() << "level_shift: " << c.level_shift << " m (added to zeta)" << std::endl;
+		}
+		else if (key == "use_level") {
+			c.use_level = (parse_value<int>(lineA, s.name.c_str()) != 0);
+			cfdwm_mpi::out() << "use_level: " << (c.use_level ? "yes" : "no (current only)") << std::endl;
+		}
+		else if (key == "horizontal_fill") {
+			std::string v = parse_string(lineA, s.name.c_str());
+			if (v == "zero") c.horizontal_fill = 0;
+			else if (v == "nearest") c.horizontal_fill = 1;
+			else if (v == "extrapolate") c.horizontal_fill = 2;
+			else
+				fatal("INPUTFILE ERROR: [current data] 'horizontal_fill' expects zero, "
+					"nearest or extrapolate (line: \"" + lineA + "\").");
+			cfdwm_mpi::out() << "horizontal_fill: " << v << std::endl;
+		}
+		else if (key == "vertical_fill") {
+			std::string v = parse_string(lineA, s.name.c_str());
+			if (v == "zero") c.vertical_fill = 0;
+			else if (v == "nearest") c.vertical_fill = 1;
+			else
+				fatal("INPUTFILE ERROR: [current data] 'vertical_fill' expects zero or "
+					"nearest (line: \"" + lineA + "\").");
+			cfdwm_mpi::out() << "vertical_fill: " << v << std::endl;
+		}
+		else if (key == "preserve") {
+			std::string v = parse_string(lineA, s.name.c_str());
+			if (v == "velocity") c.preserve = 0;
+			else if (v == "transport") c.preserve = 1;
+			else
+				fatal("INPUTFILE ERROR: [current data] 'preserve' expects velocity or "
+					"transport (line: \"" + lineA + "\").");
+			cfdwm_mpi::out() << "preserve: " << v
+				<< (c.preserve ? " (velocity scaled by h_source / h_local)" : "") << std::endl;
+		}
+		else if (key == "dispersion") {
+			std::string v = parse_string(lineA, s.name.c_str());
+			if (v == "none") c.dispersion = 0;
+			else if (v == "mean") c.dispersion = 1;
+			else
+				fatal("INPUTFILE ERROR: [current data] 'dispersion' expects none or "
+					"mean (line: \"" + lineA + "\").");
+			cfdwm_mpi::out() << "dispersion: " << v << std::endl;
+			if (c.dispersion == 1)
+				cfdwm_mpi::out() << "dispersion mean: the irregular wave components are "
+					"Doppler shifted with the boundary-mean surface current (uniform "
+					"current, Galilean transformation of the second-order solution): "
+					"wavenumbers from its unramped value at the reference time, phase "
+					"advance from its ramped, time-varying value; the full ocean-model "
+					"current is still superposed on the kinematics." << std::endl;
+		}
+		else if (key == "var_u") c.var_u = parse_string(lineA, s.name.c_str());
+		else if (key == "var_v") c.var_v = parse_string(lineA, s.name.c_str());
+		else if (key == "var_zeta") c.var_zeta = parse_string(lineA, s.name.c_str());
+		else if (key == "var_depth") c.var_depth = parse_string(lineA, s.name.c_str());
+		else if (key == "var_h") c.var_h = parse_string(lineA, s.name.c_str());
+		else {
+			warn_unknown(s.name, lineA);
+		}
+	}
+	if (c.filename.empty())
+		fatal("INPUTFILE ERROR: [current data] needs 'filename <file.nc>'.");
+	if (c.time_t0.empty())
+		fatal("INPUTFILE ERROR: [current data] needs 'time_t0 yyyymmddHHMMSS' "
+			"(the UTC date of simulation t = 0).");
+	if (!c.utm_zone_set)
+		fatal("INPUTFILE ERROR: [current data] needs 'utm_zone <zone>' (the UTM "
+			"zone of the domain frame; the file's lon/lat are projected into it).");
+	cfdwm_mpi::out() << "variables: u " << c.var_u << ", v " << c.var_v << ", zeta "
+		<< c.var_zeta << ", depth " << c.var_depth << ", h " << c.var_h << std::endl;
 }
 
 void parse_lsgrid(const Section& s) {
@@ -1103,6 +1318,7 @@ void parse_all_sections(std::istringstream& f) {
 		else if (s.name == "[wave input regular]") parse_regular(s);
 		else if (s.name == "[wave input swd]") parse_swd_input(s);
 		else if (s.name == "[seabed]") parse_seabed(s);
+		else if (s.name == "[current data]") parse_current(s);
 		else if (s.name == "[lsgrid]") parse_lsgrid(s);
 		else if (s.name == "[lsgrid2vtk]") parse_lsgrid2vtk(s);
 		else if (s.name == "[wave input vtk]") parse_vtk_input(s);
@@ -1113,8 +1329,8 @@ void parse_all_sections(std::istringstream& f) {
 				"[wave reference point], [ramps], [wave input irregular], "
 				"[wave input regular], [wave input piston], "
 				"[wave input swd], [wave input vtk], [sloping water], "
-				"[seabed], [lsgrid], [lsgrid2vtk]. Check the spelling."
-				<< std::endl;
+				"[seabed], [current data], [lsgrid], [lsgrid2vtk]. Check "
+				"the spelling." << std::endl;
 		}
 	}
 }
@@ -1189,6 +1405,130 @@ static void lsgrid_autosize(double Lmin, double Tmin, const char* src)
 		<< "." << std::endl;
 }
 
+// [current data]: open the netCDF file once. Called at the end of the
+// initialization (seabed and lsgrid bounds known) and, with 'dispersion
+// mean', earlier from the irregular branch; the second call is a no-op.
+// Sides of the lsgrid box whose boundary mean is the Doppler current of
+// 'dispersion mean': the borders the lsgrid serves (border_left/... in
+// [lsgrid] or wave_SetLsgridBorders), i.e. where the waves enter; all four
+// sides when no border is named.
+const int* doppler_mean_sides() {
+	static int sides[4];
+	for (int b = 0; b < 4; b++)
+		sides[b] = inputdata.lsgrid_border_override ? inputdata.lsgrid_border_set[b]
+			: inputdata.lsgrid_border[b];
+	return sides;
+}
+
+std::string doppler_sides_text() {
+	const int* s = doppler_mean_sides();
+	if (!s[0] && !s[1] && !s[2] && !s[3]) return "all four sides of the footprint box";
+	std::string txt = "sides";
+	if (s[0]) txt += " left";
+	if (s[1]) txt += " right";
+	if (s[2]) txt += " bottom";
+	if (s[3]) txt += " top";
+	return txt;
+}
+
+// Table of the Doppler current against time for the phase advance (see
+// Irregular.h): U(t) = ramp_current(t) * U_mean(t), with U_mean the
+// explicit 'current' vector or, for 'dispersion mean', the boundary mean
+// of the [current data] field. The nodes are the ramp breakpoints, the
+// time axis of the current file subdivided (U_mean is linear between
+// slices, the product with the ramp is quadratic, 12 sub-intervals keep
+// the trapezoid error below 1e-4 of the displacement), plus the reference
+// time. Without any time variation no table is built and the phase stays
+// U (t - tofmax) exactly.
+void build_doppler_table() {
+	const bool ramped = ramp.current_ramped();
+	const bool from_file = !irregular.current_explicit && current.active();
+	if (!ramped && !from_file) return;
+
+	std::vector<double> nodes = ramp.current_breakpoints();
+	nodes.push_back(irregular.tofmax);
+	nodes.push_back(0.0);
+	double tf0 = 0., tf1 = 0.;
+	std::vector<double> slice_t;
+	if (from_file && current.time_coverage(tf0, tf1)) {
+		// every slice time inside the coverage, the integral then spans the run
+		const double span = tf1 - tf0;
+		int nsl = 1;
+		{
+			// the slice spacing is not exposed; sample the coverage finely
+			// enough for any spacing >= 10 min (the NorKyst archive is hourly)
+			nsl = std::max(1, (int)std::ceil(span / 600.));
+		}
+		for (int j = 0; j <= nsl; j++) slice_t.push_back(tf0 + span * j / nsl);
+		nodes.insert(nodes.end(), slice_t.begin(), slice_t.end());
+	}
+	std::sort(nodes.begin(), nodes.end());
+	nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+	// subdivide every interval: the ramp times a linear U_mean is quadratic
+	std::vector<double> t;
+	const int nsub = from_file ? 12 : 1;
+	for (size_t j = 0; j + 1 < nodes.size(); j++) {
+		for (int s = 0; s < nsub; s++)
+			t.push_back(nodes[j] + (nodes[j + 1] - nodes[j]) * s / nsub);
+	}
+	t.push_back(nodes.back());
+	if (t.size() < 2) { t = {nodes.front(), nodes.front() + 1.}; }
+
+	std::vector<double> ux(t.size()), uy(t.size());
+	for (size_t j = 0; j < t.size(); j++) {
+		double Um = irregular.Ux, Vm = irregular.Uy;
+		if (from_file) {
+			current.update(t[j]);
+			if (!current.mean_boundary(t[j], doppler_mean_sides(), Um, Vm)) { Um = irregular.Ux; Vm = irregular.Uy; }
+		}
+		const double r = ramp.ramp_current(t[j]);
+		ux[j] = r * Um;
+		uy[j] = r * Vm;
+	}
+	if (from_file) current.update(0.0);
+	irregular.set_doppler_table(t, ux, uy);
+
+	double X, Y, u0, v0, u1, v1;
+	irregular.doppler_displacement(t.back(), X, Y);
+	irregular.doppler_current(t.front(), u0, v0);
+	irregular.doppler_current(t.back(), u1, v1);
+	cfdwm_mpi::out() << "Doppler current table: " << t.size() << " nodes from t = "
+		<< t.front() << " to " << t.back() << " s" << (ramped ? ", ramped" : "")
+		<< (from_file ? ", boundary mean of [current data]" : ", uniform 'current'")
+		<< "; U = (" << u0 << ", " << v0 << ") -> (" << u1 << ", " << v1
+		<< ") m/s, frame displacement at the last node (" << X << ", " << Y
+		<< ") m. Wavenumbers fixed at the reference-time current (" << irregular.Ux
+		<< ", " << irregular.Uy << ") m/s." << std::endl;
+}
+
+void load_current_file() {
+	if (current.active()) return;
+#if defined(NETCDF_enable)
+	double fp[4] = {0., 0., 0., 0.};
+	bool fp_given = false;
+	if (inputdata.lsgrid_domain_override) {
+		for (int b = 0; b < 4; b++) fp[b] = inputdata.lsgrid_domain_set[b];
+		fp_given = true;
+	}
+	else if (inputdata.lsgrid_domain_given) {
+		for (int b = 0; b < 4; b++) fp[b] = inputdata.lsgrid_domain[b];
+		fp_given = true;
+	}
+	// the velocity ramp is the [ramps] current ramp (time_rampup_current, or
+	// the plain time_rampup); the level is never ramped
+	if (ramp.current_ramped())
+		current.set_ramp([](double t) { return ramp.ramp_current(t); });
+	if (!current.load(inputdata.current_set, fp, fp_given, &wave_LocalDepth))
+		fatal("INPUTFILE ERROR: failed to load the [current data] file "
+			+ inputdata.current_set.filename + " (see the message above).");
+#else
+	fatal("INPUTFILE ERROR: [current data] needs netCDF support, which this "
+		"CFDwavemaker build does not have: recompile with NETCDF_enable=1 "
+		"(the default in make_openmp.mk / make_mpi.mk; needs libnetcdf, see "
+		"nc-config --cflags --libs).");
+#endif
+}
+
 int resolve_and_initialize() {
 	// ---- resolve the wave type -------------------------------------
 	if (!inputdata.wavetype_read)
@@ -1225,12 +1565,28 @@ int resolve_and_initialize() {
 	if (inputdata.wavetype == 5 && irregular.order != 2)
 		fatal("LSgrid interpolation uses strictly second order theory. Doesnt make sense to use grid interpolation for linear theory since this is very fast anyway. Set kinematics_surf_extrap to 2 under [wave input irregular], or remove [lsgrid].");
 
-	if (inputdata.seabed_read && inputdata.wavetype != 1
-			&& inputdata.wavetype != 5)
-		fatal("INPUTFILE ERROR: [seabed] (variable bathymetry) is "
-			"only supported for irregular waves (direct evaluation or "
-			"lsgrid interpolation). Other wave types assume constant "
-			"depth.");
+	// [seabed] is accepted with EVERY wave type as geometry (served to the
+	// linked solver through wave_Seabed*/wave_LocalDepth and used as the
+	// local depth by [current data]). Only the irregular kinematics (direct
+	// or lsgrid) can use it for the wave field itself ('kinematics 1'); for
+	// the other wave types that flag is switched off below with a warning.
+	const bool seabed_kin_supported =
+		(inputdata.wavetype == 1 || inputdata.wavetype == 5);
+	if (inputdata.seabed_read && inputdata.seabed_kinematics
+			&& !seabed_kin_supported) {
+		cfdwm_mpi::out() << "WARNING: [seabed] 'kinematics 1' is only supported "
+			"for irregular waves. The seabed surface is NOT used for the wave "
+			"kinematics of this wave type (they assume a constant depth); it is "
+			"still loaded as geometry for the linked solver (wave_Seabed*, "
+			"wave_LocalDepth) and as the local depth for [current data]."
+			<< std::endl;
+		inputdata.seabed_kinematics = false;
+	}
+	if (inputdata.current_read && !inputdata.depth_read && !inputdata.seabed_read)
+		fatal("INPUTFILE ERROR: [current data] needs the water depth of the "
+			"domain: give 'depth' under [general input data] (or a [seabed] "
+			"section). The current profile is held at the bed value below it, "
+			"and 'preserve transport' scales to it.");
 	if (inputdata.seabed_read && inputdata.depth_read
 			&& inputdata.seabed_kinematics)
 		fatal("INPUTFILE ERROR: 'depth' under [general input data] "
@@ -1240,7 +1596,7 @@ int resolve_and_initialize() {
 			"geometry-only mode, where the kinematics use the given "
 			"constant depth).");
 	if (inputdata.seabed_read && !inputdata.seabed_kinematics
-			&& !inputdata.depth_read)
+			&& !inputdata.depth_read && seabed_kin_supported)
 		fatal("INPUTFILE ERROR: [seabed] with 'kinematics 0' "
 			"(geometry-only mode) needs an explicit 'depth' under "
 			"[general input data] - the wave kinematics assume that "
@@ -1252,34 +1608,78 @@ int resolve_and_initialize() {
 
 	cfdwm_mpi::out() << "Wavetype: " << inputdata.wavetype << std::endl;
 
+	// ---- [seabed] surface: loaded for every wave type -----------------
+	if (inputdata.seabed_read) {
+		if (inputdata.seabed_file.empty())
+			fatal("INPUTFILE ERROR: [seabed] section given "
+				"without a 'file <path>' keyword.");
+		irregular.seabed.set_min_depth(inputdata.seabed_min_depth);
+		// per-process crop (wave_SetSeabedCrop): geometry-only mode only.
+		// With the kinematics on the surface the lsgrid fill is distributed
+		// across ranks by column, not by subdomain, so a rank needs depths
+		// anywhere in its fill range and the mesh must stay complete.
+		irregular.seabed.clear_crop();
+		if (inputdata.seabed_crop_override) {
+			if (inputdata.seabed_kinematics)
+				cfdwm_mpi::out() << "NOTE: wave_SetSeabedCrop() ignored because the "
+					"wave kinematics use the [seabed] surface ('kinematics 1'); "
+					"every process holds the whole mesh." << std::endl;
+			else
+				irregular.seabed.set_crop(inputdata.seabed_crop_set[0],
+					inputdata.seabed_crop_set[1], inputdata.seabed_crop_set[2],
+					inputdata.seabed_crop_set[3], inputdata.seabed_crop_margin);
+		}
+		if (!irregular.seabed.load(inputdata.seabed_file,
+				inputdata.seabed_zshift, inputdata.seabed_xshift,
+				inputdata.seabed_yshift))
+			fatal("INPUTFILE ERROR: failed to load seabed "
+				"surface " + inputdata.seabed_file);
+		sgrids.seabed = &irregular.seabed;
+		irregular.seabed.set_kinematics(inputdata.seabed_kinematics);
+		cfdwm_mpi::out() << "Seabed surface loaded: "
+			<< irregular.seabed.ntriangles_total() << " triangles"
+			<< (irregular.seabed.cropped()
+				? " in the file, " + std::to_string(irregular.seabed.ntriangles())
+				  + " kept on this process (cropped to its query box)" : "")
+			<< ", depth range ["
+			<< irregular.seabed.min_depth() << ", "
+			<< irregular.seabed.max_depth() << "] m (before the "
+			<< inputdata.seabed_min_depth << " m minimum-depth clamp)."
+			<< std::endl;
+		if (inputdata.seabed_kinematics) {
+			// representative depth (at the wave reference point) for the
+			// spectral summaries and as a fallback; the kinematics use the
+			// local depth everywhere
+			inputdata.depth = irregular.seabed.depth(inputdata.x_pos,
+				inputdata.y_pos);
+			cfdwm_mpi::out() << "Reference depth at the wave reference point: "
+				<< inputdata.depth << " m." << std::endl;
+		}
+		else if (!inputdata.depth_read) {
+			// geometry-only with a wave type whose kinematics cannot use the
+			// surface, and no 'depth' given: take the depth at the wave
+			// reference point for the constant-depth kinematics
+			inputdata.depth = irregular.seabed.depth(inputdata.x_pos,
+				inputdata.y_pos);
+			cfdwm_mpi::out() << "No 'depth' under [general input data]: the "
+				"constant-depth wave kinematics use the seabed depth at the "
+				"wave reference point, " << inputdata.depth << " m." << std::endl;
+		}
+		else
+			cfdwm_mpi::out() << "Seabed kinematics OFF (geometry-only): the "
+				"wave kinematics assume the constant depth "
+				<< inputdata.depth << " m from [general input data]"
+				<< (seabed_kin_supported
+					? " and the requested vertical theory is honoured in full" : "")
+				<< "; the surface is served to linked solvers via wave_Seabed*()."
+				<< std::endl;
+	}
+
 	// ---- irregular waves (direct or lsgrid) ------------------------
 	if (inputdata.wavetype == 1 || inputdata.wavetype == 5) {
 		if (inputdata.seabed_read) {
-			if (inputdata.seabed_file.empty())
-				fatal("INPUTFILE ERROR: [seabed] section given "
-					"without a 'file <path>' keyword.");
-			irregular.seabed.set_min_depth(inputdata.seabed_min_depth);
-			if (!irregular.seabed.load(inputdata.seabed_file,
-					inputdata.seabed_zshift, inputdata.seabed_xshift,
-					inputdata.seabed_yshift))
-				fatal("INPUTFILE ERROR: failed to load seabed "
-					"surface " + inputdata.seabed_file);
-			sgrids.seabed = &irregular.seabed;
-			irregular.seabed.set_kinematics(inputdata.seabed_kinematics);
-			cfdwm_mpi::out() << "Seabed surface loaded: "
-				<< irregular.seabed.ntriangles() << " triangles, depth range ["
-				<< irregular.seabed.min_depth() << ", "
-				<< irregular.seabed.max_depth() << "] m (before the "
-				<< inputdata.seabed_min_depth << " m minimum-depth clamp)."
-				<< std::endl;
+			// the surface itself was loaded above (all wave types)
 			if (inputdata.seabed_kinematics) {
-				// representative depth (at the wave reference point) for
-				// the spectral summaries and as a fallback; the
-				// kinematics use the local depth everywhere
-				inputdata.depth = irregular.seabed.depth(inputdata.x_pos,
-					inputdata.y_pos);
-				cfdwm_mpi::out() << "Reference depth at the wave reference point: "
-					<< inputdata.depth << " m." << std::endl;
 				cfdwm_mpi::out() << "Slope-corrected first-order kinematics active "
 					"(local depth + dispersion, exact bottom BC)." << std::endl;
 				// Both of these describe the ACTIVE-bathymetry kinematics, so
@@ -1297,13 +1697,6 @@ int resolve_and_initialize() {
 						"with [seabed] kinematics ON (the slope-corrected "
 						"eigenfunction is used instead)." << std::endl;
 			}
-			else
-				cfdwm_mpi::out() << "Seabed kinematics OFF (geometry-only): the "
-					"wave kinematics assume the constant depth "
-					<< inputdata.depth << " m from [general input data] and the "
-					"requested vertical theory is honoured in full; the surface "
-					"is served to linked solvers via wave_Seabed*()."
-					<< std::endl;
 		}
 		irregular.depth = inputdata.depth;
 		irregular.mtheta = inputdata.mtheta;
@@ -1315,6 +1708,48 @@ int resolve_and_initialize() {
 		irregular.rho = inputdata.rho;
 		irregular.ampl = inputdata.ampl;
 
+		// Uniform current for the Doppler shift. Either given explicitly
+		// ('current' under [wave input irregular]) or, with 'dispersion
+		// mean' under [current data], the footprint mean of the ocean-model
+		// current at the focus time. The latter needs the current file now,
+		// before the dispersion relation is resolved and the lsgrid filled,
+		// so it is loaded here (the block at the end then finds it loaded).
+		if (inputdata.current_read && inputdata.current_set.dispersion == 1) {
+			if (irregular.current_explicit)
+				fatal("INPUTFILE ERROR: 'current' under [wave input irregular] "
+					"and 'dispersion mean' under [current data] both define the "
+					"Doppler current. Give one of them.");
+			load_current_file();
+			double Um = 0., Vm = 0.;
+			current.update(irregular.tofmax);   // slices bracketing the focus time
+			const bool mean_ok = current.mean_boundary(irregular.tofmax,
+				doppler_mean_sides(), Um, Vm);
+			current.update(0.0);                // back to the start of the run
+			if (!mean_ok)
+				fatal("INPUTFILE ERROR: [current data] 'dispersion mean': the "
+					"boundary-mean current at the focus time could not be "
+					"evaluated (see the message above).");
+			irregular.Ux = Um;
+			irregular.Uy = Vm;
+			irregular.current_explicit = false;
+			cfdwm_mpi::out() << "[current data] dispersion mean: the wave components "
+				"are Doppler shifted with the boundary-mean surface current ("
+				<< doppler_sides_text() << ") at the reference time t = "
+				<< irregular.tofmax << " s, U = (" << Um << ", " << Vm
+				<< ") m/s (unramped: fixes the wavenumbers). The phase advance "
+				"follows the ramped, time-varying boundary mean (table built at "
+				"the end of initialization). The full ocean-model current is "
+				"still added to the kinematics (the Doppler current is not added "
+				"twice)." << std::endl;
+		}
+		if (irregular.has_current() && irregular.seabed.active())
+			fatal("INPUTFILE ERROR: a uniform current (Doppler shift) is not "
+				"supported together with [seabed] kinematics: with a varying "
+				"depth the Doppler-shifted wavenumber varies along the ray, "
+				"which this theory does not describe. Use 'kinematics off' under "
+				"[seabed] (geometry only, constant-depth kinematics) or drop the "
+				"current.");
+
 		// One of omega/k is primary, the other follows from the
 		// dispersion relation at the reference depth (known only now):
 		//  - k_first (new equal_dk format): omega = sqrt(g k tanh(k h)),
@@ -1323,6 +1758,13 @@ int resolve_and_initialize() {
 		//    precision) and, for legacy 5-column files, warn if the file
 		//    value disagreed (usually a different generation depth).
 		//    With [seabed] the reference k is re-solved locally anyway.
+		// With a uniform current, omega[] holds the INTRINSIC frequency
+		// sigma (every coefficient uses it) and kU[] the Doppler shift. For
+		// k-primary input sigma follows from the still-water relation as
+		// before. For omega-primary input the column is by default the
+		// absolute frequency a fixed observer measures, and k is solved
+		// from (omega - k.U)^2 = g k tanh(k h) per component and direction
+		// ('current_omega intrinsic' keeps the still-water solve instead).
 		if (irregular.k_first) {
 			for (int ci = 0; ci < (int)irregular.k.size(); ci++) {
 				const double kh = irregular.k[ci] * irregular.depth;
@@ -1330,6 +1772,30 @@ int resolve_and_initialize() {
 				irregular.omega[ci] = std::sqrt(
 					irregular.g * irregular.k[ci] * th);
 			}
+		}
+		else if (irregular.has_current() && irregular.omega_absolute) {
+			const double mt = irregular.mtheta * PI / 180.0;
+			for (int ci = 0; ci < (int)irregular.k.size(); ci++) {
+				const double th = irregular.theta[ci] + mt;
+				const double Up = irregular.Ux * std::cos(th)
+					+ irregular.Uy * std::sin(th);
+				double k_new = 0.;
+				if (!irregular.doppler_k(irregular.omega[ci], Up,
+						irregular.depth, k_new))
+					fatal("INPUTFILE ERROR: component " + std::to_string(ci + 1)
+						+ " (omega = " + std::to_string(irregular.omega[ci])
+						+ " rad/s, direction " + std::to_string(th * 180. / PI)
+						+ " deg) has no solution of the Doppler-shifted "
+						"dispersion relation with the opposing current U.k = "
+						+ std::to_string(Up) + " m/s (wave blocking). Reduce the "
+						"current, drop the component, or give the spectrum on "
+						"the wavenumber lattice (equal_dk 1).");
+				irregular.k[ci] = k_new;
+				irregular.omega[ci] -= k_new * Up;   // intrinsic sigma
+			}
+			cfdwm_mpi::out() << "Doppler-shifted dispersion relation solved for "
+				<< irregular.k.size() << " components (OMEGA column read as "
+				"absolute frequency)." << std::endl;
 		}
 		else {
 			int nbad = 0;
@@ -1358,6 +1824,9 @@ int resolve_and_initialize() {
 			}
 		}
 
+		// k is final: the Doppler terms k.U (all zero without a current)
+		irregular.rebuild_doppler();
+
 		if (inputdata.bw_auto_calc) {
 			irregular.dw_bandwidth = irregular.bandwidth_estimator();
 			cfdwm_mpi::out() << "BW_autocalc: Bandwidth parameter set to " << irregular.dw_bandwidth << " rad/s." << std::endl;
@@ -1380,6 +1849,15 @@ int resolve_and_initialize() {
 	else if (inputdata.wavetype == 11) {
 		if (!inputdata.property_read)
 			fatal("INPUTFILE ERROR: Wave maker selected, but no wavemaker property data found in input file.");
+	}
+	else if (inputdata.wavetype == 61) {
+		// no waves: nothing to initialize. A [seabed] surface (loaded
+		// above) serves as geometry for the linked solver (wave_Seabed*,
+		// wave_LocalDepth) and as the local depth for [current data].
+		cfdwm_mpi::out() << "Wave type none: the wave kinematics are identically "
+			"zero" << (inputdata.current_read
+				? "; the kinematics are the [current data] field alone." : ".")
+			<< std::endl;
 	}
 	else if (inputdata.wavetype == 21) {
 		if (!inputdata.property_read)
@@ -1795,6 +2273,20 @@ int resolve_and_initialize() {
 		inputdata.slope_rotmat[7] = sin(pitch) * sin(yaw);
 		inputdata.slope_rotmat[8] = cos(pitch);
 	}
+
+	// ---- [current data] -------------------------------------------
+	// Last, so that the seabed (local depth) and the lsgrid bounds (the
+	// footprint of the startup report) are known. Every rank reads the
+	// file. (With 'dispersion mean' the irregular branch has loaded it
+	// already; load_current_file() is then a no-op.)
+	if (inputdata.current_read)
+		load_current_file();
+
+	// ---- time-varying Doppler current ------------------------------
+	// Needs the [ramps] current ramp and (with 'dispersion mean') the
+	// current file, so it is built last.
+	if ((inputdata.wavetype == 1 || inputdata.wavetype == 5) && irregular.has_current())
+		build_doppler_table();
 	cfdwm_mpi::out() << "WaveID: " << inputdata.wavetype << std::endl;
 
 	return 0;
@@ -1821,6 +2313,9 @@ int cfdwm_read_input() {
 		fresh.lsgrid_domain_override = inputdata.lsgrid_domain_override;
 		fresh.lsgrid_border_override = inputdata.lsgrid_border_override;
 		fresh.lsgrid_border_margin   = inputdata.lsgrid_border_margin;
+		for (int i = 0; i < 4; ++i)
+			fresh.seabed_crop_set[i] = inputdata.seabed_crop_set[i];
+		fresh.seabed_crop_override = inputdata.seabed_crop_override;
 		inputdata = fresh;
 	}
 	// The parse phase also writes directly into the wave-object
@@ -1836,6 +2331,7 @@ int cfdwm_read_input() {
 	wavemaker.~Wavemaker();   new (&wavemaker) Wavemaker();
 	sgrids.~lsGridSpline();   new (&sgrids) lsGridSpline();
 	ramp.~Ramp();             new (&ramp) Ramp();
+	current.~Current();       new (&current) Current();   // also closes the netCDF file
 	std::string lineA;
 	std::ifstream fid;
 	std::string res;

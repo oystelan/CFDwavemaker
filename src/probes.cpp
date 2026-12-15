@@ -38,7 +38,7 @@ void Probes::write(double tpt, Irregular& irregular, Ramp& ramp) {
 		double zpt = coords[i].z;
 		double welev, ux, uy, uz;
 
-		welev = ramp.ramp(tpt, xpt, ypt) * irregular.eta(tpt, xpt, ypt);
+		welev = swl + ramp.ramp(tpt, xpt, ypt) * (irregular.eta(tpt, xpt, ypt) - swl);
 		ux = ramp.ramp(tpt, xpt, ypt) * irregular.u(tpt, xpt, ypt, zpt);
 		uy = ramp.ramp(tpt, xpt, ypt) * irregular.v(tpt, xpt, ypt, zpt);
 		uz = ramp.ramp(tpt, xpt, ypt) * irregular.w(tpt, xpt, ypt, zpt);
@@ -97,7 +97,7 @@ void Probes::write(double tpt, Wavemaker& wavemaker, Ramp& ramp){
 		double ypt = coords[i].y;
 		double zpt = coords[i].z;
 		double welev, ux, uy, uz;
-		welev = ramp.ramp(tpt, xpt, ypt) * wavemaker.wave_elev_piston(tpt);
+		welev = swl + ramp.ramp(tpt, xpt, ypt) * wavemaker.wave_elev_piston(tpt);
 		ux = ramp.ramp(tpt, xpt, ypt) * wavemaker.u_piston(tpt);
 		uy = 0.;
 		uz = 0.;
@@ -122,7 +122,7 @@ void Probes::write(double tpt, Stokes5& stokes5, Ramp& ramp) {
 		double ypt = coords[i].y;
 		double zpt = coords[i].z;
 		double welev, ux, uy, uz;
-		welev = ramp.ramp(tpt, xpt, ypt) * stokes5.eta(tpt, xpt, ypt);
+		welev = swl + ramp.ramp(tpt, xpt, ypt) * (stokes5.eta(tpt, xpt, ypt) - swl);
 		ux = ramp.ramp(tpt, xpt, ypt) * stokes5.u(tpt, xpt, ypt, zpt);
 		uy = ramp.ramp(tpt, xpt, ypt) * stokes5.v(tpt, xpt, ypt, zpt);
 		uz = ramp.ramp(tpt, xpt, ypt) * stokes5.w(tpt, xpt, ypt, zpt);
@@ -146,7 +146,7 @@ void Probes::write(double tpt, FentonStream& fenton, Ramp& ramp) {
 		double ypt = coords[i].y;
 		double zpt = coords[i].z;
 		double welev, ux, uy, uz;
-		welev = ramp.ramp(tpt, xpt, ypt) * fenton.eta(tpt, xpt, ypt);
+		welev = swl + ramp.ramp(tpt, xpt, ypt) * (fenton.eta(tpt, xpt, ypt) - swl);
 		ux = ramp.ramp(tpt, xpt, ypt) * fenton.u(tpt, xpt, ypt, zpt);
 		uy = ramp.ramp(tpt, xpt, ypt) * fenton.v(tpt, xpt, ypt, zpt);
 		uz = ramp.ramp(tpt, xpt, ypt) * fenton.w(tpt, xpt, ypt, zpt);
@@ -182,8 +182,9 @@ void Probes::write(double tpt, SpectralWaveData* swd, Ramp& ramp){
 		double ypt = coords[i].y;
 		double zpt = coords[i].z;
 		double welev, ux, uy, uz;
-		welev = ramp.ramp(tpt, xpt, ypt) * swd->Elev(xpt, ypt);
-		vector_swd U = swd->GradPhi(xpt, ypt, zpt);
+		// SWD frame: z = 0 at the calm surface
+		welev = swl + ramp.ramp(tpt, xpt, ypt) * swd->Elev(xpt, ypt);
+		vector_swd U = swd->GradPhi(xpt, ypt, zpt - swl);
 		ux = ramp.ramp(tpt, xpt, ypt) * U.x;
 		uy = ramp.ramp(tpt, xpt, ypt) * U.y;
 		uz = ramp.ramp(tpt, xpt, ypt) * U.z;

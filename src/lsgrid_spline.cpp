@@ -107,16 +107,16 @@ void lsGridSpline::compact() {
 	std::vector<Fld> flds = {
 		{&ETA,4,false},{&ETAdx,2,false},{&ETAdy,2,false},{&ETAdt,4,false},
 		{&UX,4,true},{&UY,4,true},{&UZ,4,true},
-		{&Udt,4,true},{&Udx,2,true},{&Udy,2,true},{&Uds,2,true},
-		{&Vdt,4,true},{&Vdx,2,true},{&Vdy,2,true},{&Vds,2,true},
-		{&Wdt,4,true},{&Wdx,2,true},{&Wdy,2,true},{&Wds,2,true}
+		{&Udt,4,true},{&Udx,2,true},{&Udy,2,true},{&Uds,4,true},
+		{&Vdt,4,true},{&Vdx,2,true},{&Vdy,2,true},{&Vds,4,true},
+		{&Wdt,4,true},{&Wdx,2,true},{&Wdy,2,true},{&Wds,4,true}
 	};
 	if (store_pressure) {
 		flds.push_back({&P,4,true});
 		flds.push_back({&Pdt,4,true});
 		flds.push_back({&Pdx,2,true});
 		flds.push_back({&Pdy,2,true});
-		flds.push_back({&Pds,2,true});
+		flds.push_back({&Pds,4,true});
 	}
 	for (Fld& f : flds) {
 		const long per = f.layered ? nl : 1;
@@ -172,15 +172,15 @@ void lsGridSpline::allocate() {
 	Udt = new double[4 * nnodes * nl];
 	Udx = new double[2 * nnodes * nl];
 	Udy = new double[2 * nnodes * nl];
-	Uds = new double[2 * nnodes * nl];
+	Uds = new double[4 * nnodes * nl];
 	Vdt = new double[4 * nnodes * nl];
 	Vdx = new double[2 * nnodes * nl];
 	Vdy = new double[2 * nnodes * nl];
-	Vds = new double[2 * nnodes * nl];
+	Vds = new double[4 * nnodes * nl];
 	Wdt = new double[4 * nnodes * nl];
 	Wdx = new double[2 * nnodes * nl];
 	Wdy = new double[2 * nnodes * nl];
-	Wds = new double[2 * nnodes * nl];
+	Wds = new double[4 * nnodes * nl];
 
 	// Dynamic pressure (optional: the GABC's p_nh source)
 	if (store_pressure) {
@@ -188,7 +188,7 @@ void lsGridSpline::allocate() {
 		Pdt = new double[4 * nnodes * nl];
 		Pdx = new double[2 * nnodes * nl];
 		Pdy = new double[2 * nnodes * nl];
-		Pds = new double[2 * nnodes * nl];
+		Pds = new double[4 * nnodes * nl];
 	}
 
 	// Misc fields
@@ -221,15 +221,19 @@ double lsGridSpline::clayer(int layerno) {
 	return 1./double(nl);
 }
 
-// Transforms normal z axis to streched sigma coordinates 
-// s defined between -1 (seabed) and 0 (free surface)
+// Transforms normal z axis to streched sigma coordinates
+// s defined between -1 (seabed) and 0 (free surface).
+// z and wave_elev are in the solver frame (swl included): the bed is at
+// swl - depth and the water column is depth + (wave_elev - swl) high
+// (v3.8.4; before, z was taken relative to swl while every caller passed
+// the solver-frame z, which misplaced the layers for swl != 0).
 double lsGridSpline::z2s(double z, double wave_elev, double depth) {
-	return (z - (wave_elev - swl)) / (depth + (wave_elev - swl));
+	return (z - wave_elev) / (depth + (wave_elev - swl));
 }
 
-// Transforms stretched sigma coordinate to normal z
+// Transforms stretched sigma coordinate to normal z (solver frame)
 double lsGridSpline::s2z(double s, double wave_elev, double depth) {
-	return (wave_elev - swl) + s * (depth + (wave_elev - swl));
+	return wave_elev + s * (depth + (wave_elev - swl));
 }
 
 /* Exponential vertical stretching; see layer_stretch.h for the mapping and for
@@ -377,11 +381,12 @@ bool lsGridSpline::try_sigma_fft_setup(Irregular& irregular) {
 	// periodic field: incompatible with variable bathymetry
 	if (irregular.seabed.active()) return false;
 	if (sfft.enabled) return true;
-	// sigma value of each layer (x-independent by construction)
+	// sigma value of each layer (x-independent by construction); the
+	// vertical slopes come from the fill's analytic s-derivatives, so one
+	// FFT layer per stored layer (v3.8.2 filled three levels per layer
+	// and differenced them, at three times the transform count)
 	std::vector<double> svals(nl);
-	for (int m = 0; m < nl; m++) {
-		svals[m] = u2sigma(ds * m);
-	}
+	for (int m = 0; m < nl; m++) svals[m] = u2sigma(ds * m);
 	// grid spacings; the sigma-FFT requires them to equal the lattice
 	// tile node spacing (the input reader snaps the grid accordingly)
 	const double dxg = (nx > 1)
@@ -394,11 +399,17 @@ bool lsGridSpline::try_sigma_fft_setup(Irregular& irregular) {
 
 void lsGridSpline::sigma_fft_fill_level(Irregular& irregular, double t,
                                         int tt) {
-	std::vector<double> eta_v, u_v, v_v, w_v, p_v;
+	std::vector<double> eta_v, u_v, v_v, w_v, p_v, us_v, vs_v, ws_v, ps_v;
 	sfft.fill(irregular, t, eta_v, u_v, v_v, w_v,
-		store_pressure ? &p_v : nullptr);
+		store_pressure ? &p_v : nullptr,
+		&us_v, &vs_v, &ws_v, store_pressure ? &ps_v : nullptr);
 	const int nfx = sfft.nfftx, nfy = sfft.nffty;
 	const int NP = nfx * nfy;
+	// the fill returns d/ds at fixed (x, y); the grid stores d/du with the
+	// computational layer coordinate u, chain rule through the stretching
+	std::vector<double> dsdu(nl);
+	for (int m = 0; m < nl; m++)
+		dsdu[m] = layer_stretch::dsigma_du(ds * m, stretch_beta);
 	for (int i = 0; i < nx; i++) {
 		const int ii = i % nfx;       // node nx-1 wraps onto node 0
 		for (int j = 0; j < ny; j++) {
@@ -408,10 +419,11 @@ void lsGridSpline::sigma_fft_fill_level(Irregular& irregular, double t,
 			ETA[tt * nnodes + nid(i, j)] = eta_v[p] + swl;
 			for (int m = 0; m < nl; m++) {
 				const long idx = ((long)tt * nnodes + nid(i, j)) * nl + m;
-				UX[idx] = u_v[(size_t)m * NP + p];
-				UY[idx] = v_v[(size_t)m * NP + p];
-				UZ[idx] = w_v[(size_t)m * NP + p];
-				if (store_pressure) P[idx] = p_v[(size_t)m * NP + p];
+				const size_t q = (size_t)m * NP + p;
+				UX[idx] = u_v[q]; Uds[idx] = us_v[q] * dsdu[m];
+				UY[idx] = v_v[q]; Vds[idx] = vs_v[q] * dsdu[m];
+				UZ[idx] = w_v[q]; Wds[idx] = ws_v[q] * dsdu[m];
+				if (store_pressure) { P[idx] = p_v[q]; Pds[idx] = ps_v[q] * dsdu[m]; }
 			}
 		}
 	}
@@ -527,7 +539,7 @@ void lsGridSpline::update_gradient_eta_dxdy(double* eta, double* gradx,double* g
 	}
 }
 
-void lsGridSpline::update_gradient_dxdydz(double* data, double* gradx, double* grady, double* gradz){
+void lsGridSpline::update_gradient_dxdy(double* data, double* gradx, double* grady){
     // compute spatial gradient using central difference
 
     int tid0 = (tstep + 1) % 4;
@@ -623,49 +635,6 @@ void lsGridSpline::update_gradient_dxdydz(double* data, double* gradx, double* g
 			}
 		}
 	}
-    if (nl == 1){
-		#pragma omp for
-		for (int i = 0; i < nx; i++) {
-			for (int j = 0; j < ny; j++) {
-				gradz[0 * nnodes + nid(i, j)] = 0.;
-				gradz[1 * nnodes + nid(i, j)] = 0.;
-			}
-		}
-	}
-	else{
-		// compute grad z spatial gradient using central difference
-		#pragma omp for collapse(2)
-		for (int i = 0; i < nx; i++) {
-			for (int j = 0; j < ny; j++) {
-				for (int m = 1; m < (nl-1); m++) {
-					gradz[(0 * nnodes + nid(i, j)) * nl + m] = (
-							(data[(tid0 * nnodes + nid(i, j)) * nl + (m + 1)] -
-							data[(tid0 * nnodes + nid(i, j)) * nl + (m - 1)]) / (2 * ds));
-					gradz[(1 * nnodes + nid(i, j)) * nl + m] = (
-							(data[(tid1 * nnodes + nid(i, j)) * nl + (m + 1)] -
-							data[(tid1 * nnodes + nid(i, j)) * nl + (m - 1)]) / (2 * ds));
-				}
-			}
-		}
-		// z=0 and z=zn
-		#pragma omp for collapse(2)
-		for (int i = 0; i < nx; i++) {
-			for (int j = 0; j < ny; j++) {
-				gradz[(0 * nnodes + nid(i, j)) * nl] = (
-						(data[(tid0 * nnodes + nid(i, j)) * nl + 1] -
-						data[(tid0 * nnodes + nid(i, j)) * nl]) / ds);
-				gradz[(0 * nnodes + nid(i, j)) * nl + (nl - 1)] = (
-						(data[(tid0 * nnodes + nid(i, j)) * nl + (nl - 1)] -
-						data[(tid0 * nnodes + nid(i, j)) * nl + (nl - 2)]) / ds);
-				gradz[(1 * nnodes + nid(i, j)) * nl] = (
-						(data[(tid1 * nnodes + nid(i, j)) * nl + 1] -
-						data[(tid1 * nnodes + nid(i, j)) * nl]) / ds);
-				gradz[(1 * nnodes + nid(i, j)) * nl + (nl - 1)] = (
-						(data[(tid1 * nnodes + nid(i, j)) * nl + (nl - 1)] -
-						data[(tid1 * nnodes + nid(i, j)) * nl + (nl - 2)]) / ds);
-			}
-		}
-	}
 }
 
 void lsGridSpline::square_vals(double* C, double* data, int nxp, int nyp, int tid){
@@ -706,8 +675,8 @@ double lsGridSpline::spline_interp_velo(double* U, double* Udt, double* Udx, dou
     cube_vals(Dx, Udx, nxp, nyp, nsp1, 1);
     cube_vals(Cy, Udy, nxp, nyp, nsp0, 0);
     cube_vals(Dy, Udy, nxp, nyp, nsp1, 1);
-    cube_vals(Cs, Uds, nxp, nyp, nsp0, 0);
-    cube_vals(Ds, Uds, nxp, nyp, nsp1, 1);
+    cube_vals(Cs, Uds, nxp, nyp, nsp0, tid1);
+    cube_vals(Ds, Uds, nxp, nyp, nsp1, tid2);
 
     // gcompute spline coefficients
     double a00 = dx * Cx[0] - (C[2] - C[0]);
@@ -1041,6 +1010,139 @@ void lsGridSpline::compute_mpi_partition() {
 	mpi_i0 = mpi_bounds[r]; mpi_i1 = mpi_bounds[r + 1];
 }
 
+void lsGridSpline::node_uvwp(Irregular& irregular, double t, double xpt, double ypt,
+                             double eta_temp, double ucoord, const double* phi0,
+                             UVWP& out, UVWP& dz) {
+	const double zpt0 = sigmaS2cart(ucoord, eta_temp, local_depth(xpt, ypt));
+	if (irregular.seabed.active()) {
+		// variable bathymetry: slope-corrected first order + depth-local S&D
+		// second order; layers follow the local depth
+		UVWP d1, d2;
+		UVWP S = irregular.uvwp1_slope(t, xpt, ypt, zpt0 - swl, &d1);
+		if (irregular.order >= 2) {
+			UVWP S2 = irregular.uvwp2_slope(t, xpt, ypt, zpt0 - swl, &d2);
+			S.u += S2.u; S.v += S2.v; S.w += S2.w; S.p += S2.p;
+			d1.u += d2.u; d1.v += d2.v; d1.w += d2.w; d1.p += d2.p;
+		}
+		out = S;
+		dz = d1;
+		return;
+	}
+	// zpt0 is in the solver frame; uvw1/uvw2 (like u1/v1/w1/dp1) take z
+	// measured from the still water level, so the layer is shifted by swl
+	const double zpt0max = std::max(0., zpt0 - swl);
+	const double zpt0min = std::min(0., zpt0 - swl);
+	const bool above = zpt0 - swl > 0.;        // Taylor extension: slope = the z = 0 gradient
+	UVWP d1, d2;
+	const UVWP U1 = irregular.uvw1(t, xpt, ypt, zpt0min, &d1);
+	const UVWP U2 = irregular.uvw2(t, xpt, ypt, zpt0min, &d2);
+	out.u = U1.u + U2.u + phi0[0] * zpt0max;
+	out.v = U1.v + U2.v + phi0[1] * zpt0max;
+	out.w = U1.w + U2.w + phi0[2] * zpt0max;
+	dz.u = above ? phi0[0] : d1.u + d2.u;
+	dz.v = above ? phi0[1] : d1.v + d2.v;
+	dz.w = above ? phi0[2] : d1.w + d2.w;
+	out.p = 0.0;
+	dz.p = 0.0;
+	if (!store_pressure) return;
+	if (irregular.order >= 2 && irregular.vertical_theory != 1) {
+		// the second-order composition of Irregular::dp(): dp1 + dp2 below
+		// swl, continued linearly above with the z = 0 gradient (phi0[3])
+		const double zp0 = std::min(0., zpt0 - swl);
+		UVWP D1 = d1;
+		double p1 = U1.p;
+		if (zp0 != zpt0min) p1 = irregular.uvw1(t, xpt, ypt, zp0, &D1).p;
+		// dp2 is rho times the p of uvw2, already in hand from the velocity
+		// pass at the same level (second pair loop only if the levels differ)
+		double p2z = irregular.rho * d2.p;
+		double p2 = irregular.rho * U2.p;
+		if (zp0 != zpt0min) p2 = irregular.dp2(t, xpt, ypt, zp0, &p2z);
+		out.p = p1 + p2 + phi0[3] * zpt0max;
+		dz.p = above ? phi0[3] : D1.p + p2z;
+	}
+	else {
+		// other pressure models (smit, first order): no analytic derivative
+		// exposed, tight central difference in z instead
+		const double hz = 1.0e-4;
+		out.p = irregular.dp(t, xpt, ypt, zpt0);
+		dz.p = (irregular.dp(t, xpt, ypt, zpt0 + hz) - irregular.dp(t, xpt, ypt, zpt0 - hz)) / (2.0 * hz);
+	}
+}
+
+void lsGridSpline::fill_column(Irregular& irregular, double t, int tt, int i, int j) {
+	const double xpt = domain[0] + dx * i;
+	const double ypt = domain[2] + dy * j;
+	const long nd = nid(i, j);
+	double phi0[4] = {0., 0., 0., 0.};
+	if (irregular.seabed.active()) {
+		ETA[tt * nnodes + nd] = irregular.eta1_slope(t, xpt, ypt) + swl;
+		if (irregular.order >= 2)
+			ETA[tt * nnodes + nd] += irregular.eta2_slope(t, xpt, ypt);
+	}
+	else {
+		ETA[tt * nnodes + nd] = irregular.eta1(t, xpt, ypt) + irregular.eta2(t, xpt, ypt) + swl;
+		phi0[0] = irregular.phi1_dxdz(t, xpt, ypt);
+		phi0[1] = irregular.phi1_dydz(t, xpt, ypt);
+		phi0[2] = irregular.phi1_dzdz(t, xpt, ypt);
+		if (store_pressure) phi0[3] = irregular.dp1_dz(t, xpt, ypt);
+	}
+	const double eta_temp = ETA[tt * nnodes + nd];
+	// chain rule from d/dz to d/du: z = (eta - swl) + sigma(u) (h + eta - swl), see s2z()
+	const double dzdsigma = local_depth(xpt, ypt) + (eta_temp - swl);
+	for (int m = 0; m < nl; m++) {
+		const long idx = ((long)tt * nnodes + nd) * nl + m;
+		UVWP S, D;
+		node_uvwp(irregular, t, xpt, ypt, eta_temp, ds * m, phi0, S, D);
+		const double dzdu = dzdsigma * layer_stretch::dsigma_du(ds * m, stretch_beta);
+		UX[idx] = S.u; Uds[idx] = D.u * dzdu;
+		UY[idx] = S.v; Vds[idx] = D.v * dzdu;
+		UZ[idx] = S.w; Wds[idx] = D.w * dzdu;
+		if (store_pressure) { P[idx] = S.p; Pds[idx] = D.p * dzdu; }
+	}
+}
+
+#if SWD_enable
+void lsGridSpline::swd_column(SpectralWaveData* swd, double eta_swd, double eta_temp,
+                              int tt, int i, int j, double xpt, double ypt) {
+	// The SWD field is clamped at its own surface and is not meant to be
+	// evaluated below the bed, so the slope uses a one-sided second-order
+	// difference at the top and bottom layers and a central one elsewhere.
+	const double h = local_depth(xpt, ypt);
+	auto grad = [&](double ucoord) {
+		const double zpt0 = sigmaS2cart(ucoord, eta_temp, h);           // CFD frame
+		const double zpt_swd = std::min(zpt0 - swl, eta_swd);           // SWD frame, clamped at surface
+		return swd->GradPhi(xpt, ypt, zpt_swd);
+	};
+	const long nd = nid(i, j);
+	for (int m = 0; m < nl; m++) {
+		const long idx = ((long)tt * nnodes + nd) * nl + m;
+		const double u = ds * m;
+		vector_swd U = grad(u);
+		UX[idx] = U.x; UY[idx] = U.y; UZ[idx] = U.z;
+		double sx, sy, sz;
+		if (m == nl - 1) {
+			vector_swd A = grad(u - SLOPE_DU), B = grad(u - 2.0 * SLOPE_DU);
+			sx = (3.0 * U.x - 4.0 * A.x + B.x) / (2.0 * SLOPE_DU);
+			sy = (3.0 * U.y - 4.0 * A.y + B.y) / (2.0 * SLOPE_DU);
+			sz = (3.0 * U.z - 4.0 * A.z + B.z) / (2.0 * SLOPE_DU);
+		}
+		else if (m == 0) {
+			vector_swd A = grad(u + SLOPE_DU), B = grad(u + 2.0 * SLOPE_DU);
+			sx = (-3.0 * U.x + 4.0 * A.x - B.x) / (2.0 * SLOPE_DU);
+			sy = (-3.0 * U.y + 4.0 * A.y - B.y) / (2.0 * SLOPE_DU);
+			sz = (-3.0 * U.z + 4.0 * A.z - B.z) / (2.0 * SLOPE_DU);
+		}
+		else {
+			vector_swd A = grad(u + SLOPE_DU), B = grad(u - SLOPE_DU);
+			sx = (A.x - B.x) / (2.0 * SLOPE_DU);
+			sy = (A.y - B.y) / (2.0 * SLOPE_DU);
+			sz = (A.z - B.z) / (2.0 * SLOPE_DU);
+		}
+		Uds[idx] = sx; Vds[idx] = sy; Wds[idx] = sz;
+	}
+}
+#endif
+
 void lsGridSpline::initialize_kinematics(Irregular& irregular) {
 	fill_all = true;
 
@@ -1069,14 +1171,14 @@ void lsGridSpline::initialize_kinematics(Irregular& irregular) {
 		}
 		update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 		update_gradient_eta_dt(ETA, ETAdt);
-		update_gradient_dxdydz(UX, Udx, Udy, Uds);
+		update_gradient_dxdy(UX, Udx, Udy);
 		update_gradient_dt(UX, Udt);
-		update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+		update_gradient_dxdy(UY, Vdx, Vdy);
 		update_gradient_dt(UY, Vdt);
-		update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+		update_gradient_dxdy(UZ, Wdx, Wdy);
 		update_gradient_dt(UZ, Wdt);
 		if (store_pressure) {
-			update_gradient_dxdydz(P, Pdx, Pdy, Pds);
+			update_gradient_dxdy(P, Pdx, Pdy);
 			update_gradient_dt(P, Pdt);
 		}
 		if (dump_vtk) write_vtk(false);
@@ -1105,57 +1207,7 @@ void lsGridSpline::initialize_kinematics(Irregular& irregular) {
 		for (int tt = 0; tt < 4; tt++){ // We initialize 4 steps in time
 			for (int i = i0; i < i1; i++) {
 				for (int j = 0; j < ny; j++) {
-					double xpt = domain[0] + dx * i;
-					double ypt = domain[2] + dy * j;
-
-					if (irregular.seabed.active()) {
-						// variable bathymetry: slope-corrected first order
-						// + depth-local S&D second order; layers follow
-						// the local depth
-						ETA[tt * nnodes + nid(i, j)] = irregular.eta1_slope(tt0[tt], xpt, ypt) + swl;
-						if (irregular.order >= 2)
-							ETA[tt * nnodes + nid(i, j)] += irregular.eta2_slope(tt0[tt], xpt, ypt);
-						double eta_temp = ETA[tt * nnodes + nid(i, j)];
-						for (int m = 0; m < nl; m++) {
-							double zpt0 = sigmaS2cart(ds*m, eta_temp, local_depth(xpt, ypt));
-							UVWP S = irregular.uvwp1_slope(tt0[tt], xpt, ypt, zpt0 - swl);
-							if (irregular.order >= 2) {
-								UVWP S2 = irregular.uvwp2_slope(tt0[tt], xpt, ypt, zpt0 - swl);
-								S.u += S2.u; S.v += S2.v; S.w += S2.w; S.p += S2.p;
-							}
-							UX[(tt * nnodes + nid(i, j)) * nl + m] = S.u;
-							UY[(tt * nnodes + nid(i, j)) * nl + m] = S.v;
-							UZ[(tt * nnodes + nid(i, j)) * nl + m] = S.w;
-							if (store_pressure)
-								P[(tt * nnodes + nid(i, j)) * nl + m] = S.p;
-						}
-						continue;
-					}
-
-					ETA[tt * nnodes + nid(i, j)] = irregular.eta1(tt0[tt], xpt, ypt) + irregular.eta2(tt0[tt], xpt, ypt) + swl;
-
-					double eta_temp = ETA[tt * nnodes + nid(i, j)];
-
-					double PHI0_dxdz = irregular.phi1_dxdz(tt0[tt], xpt, ypt);
-					double PHI0_dydz = irregular.phi1_dydz(tt0[tt], xpt, ypt);
-					double PHI0_dzdz = irregular.phi1_dzdz(tt0[tt], xpt, ypt);
-
-					for (int m = 0; m < nl; m++) {
-						double zpt0 = sigmaS2cart(ds*m, eta_temp, local_depth(xpt, ypt));
-						double zpt0max = std::max(0., zpt0 - swl);
-						double zpt0min = std::min(0., zpt0); // swl already included in irregular class functions
-
-						//UX0[i * ny * nl + j * nl + m] = irregular.u1(t0, xpt, ypt, zpt0min) + irregular.u2(t0, xpt, ypt, zpt0min) + PHI0_dxdz * zpt0max;
-						//UY0[i * ny * nl + j * nl + m] = irregular.v1(t0, xpt, ypt, zpt0min) + irregular.v2(t0, xpt, ypt, zpt0min) + PHI0_dydz * zpt0max;
-						//UZ0[i * ny * nl + j * nl + m] = irregular.w1(t0, xpt, ypt, zpt0min) + irregular.w2(t0, xpt, ypt, zpt0min) + PHI0_dzdz * zpt0max;
-
-						UVWP U2 = irregular.uvw2(tt0[tt], xpt, ypt, zpt0min);
-						UX[(tt * nnodes + nid(i, j)) * nl + m] = irregular.u1(tt0[tt], xpt, ypt, zpt0min) + U2.u + PHI0_dxdz * zpt0max;
-						UY[(tt * nnodes + nid(i, j)) * nl + m] = irregular.v1(tt0[tt], xpt, ypt, zpt0min) + U2.v + PHI0_dydz * zpt0max;
-						UZ[(tt * nnodes + nid(i, j)) * nl + m] = irregular.w1(tt0[tt], xpt, ypt, zpt0min) + U2.w + PHI0_dzdz * zpt0max;
-						if (store_pressure)
-							P[(tt * nnodes + nid(i, j)) * nl + m] = irregular.dp(tt0[tt], xpt, ypt, zpt0);
-					}
+					fill_column(irregular, tt0[tt], tt, i, j);
 				}
 			}
 		}
@@ -1168,20 +1220,26 @@ void lsGridSpline::initialize_kinematics(Irregular& irregular) {
 		cfdwm_mpi::allgather_columns_var(UX  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		cfdwm_mpi::allgather_columns_var(UY  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		cfdwm_mpi::allgather_columns_var(UZ  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Uds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Vds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Wds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		if (store_pressure)
+			{
 			cfdwm_mpi::allgather_columns_var(P + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			cfdwm_mpi::allgather_columns_var(Pds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		}
 	}
 	// Update derivatives
 	update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 	update_gradient_eta_dt(ETA, ETAdt);
-	update_gradient_dxdydz(UX, Udx, Udy, Uds);
+	update_gradient_dxdy(UX, Udx, Udy);
 	update_gradient_dt(UX, Udt);
-	update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+	update_gradient_dxdy(UY, Vdx, Vdy);
 	update_gradient_dt(UY, Vdt);
-	update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+	update_gradient_dxdy(UZ, Wdx, Wdy);
 	update_gradient_dt(UZ, Wdt);
 	if (store_pressure) {
-		update_gradient_dxdydz(P, Pdx, Pdy, Pds);
+		update_gradient_dxdy(P, Pdx, Pdy);
 		update_gradient_dt(P, Pdt);
 	}
 
@@ -1244,14 +1302,14 @@ void lsGridSpline::initialize_kinematics_with_ignore(Irregular& irregular) {
 		}
 		update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 		update_gradient_eta_dt(ETA, ETAdt);
-		update_gradient_dxdydz(UX, Udx, Udy, Uds);
+		update_gradient_dxdy(UX, Udx, Udy);
 		update_gradient_dt(UX, Udt);
-		update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+		update_gradient_dxdy(UY, Vdx, Vdy);
 		update_gradient_dt(UY, Vdt);
-		update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+		update_gradient_dxdy(UZ, Wdx, Wdy);
 		update_gradient_dt(UZ, Wdt);
 		if (store_pressure) {
-			update_gradient_dxdydz(P, Pdx, Pdy, Pds);
+			update_gradient_dxdy(P, Pdx, Pdy);
 			update_gradient_dt(P, Pdt);
 		}
 		if (dump_vtk) write_vtk(false);
@@ -1280,59 +1338,8 @@ void lsGridSpline::initialize_kinematics_with_ignore(Irregular& irregular) {
 		for (int tt = 0; tt < 4; tt++){ // We initialize 4 steps in time
 			for (int i = i0; i < i1; i++) {
 				for (int j = 0; j < ny; j++) {
-					if (fill_node(i, j)) {
-						double xpt = domain[0] + dx * i;
-						double ypt = domain[2] + dy * j;
-
-						if (irregular.seabed.active()) {
-							// variable bathymetry: slope-corrected first order
-							// + depth-local S&D second order; layers
-							// follow the local depth
-							ETA[tt * nnodes + nid(i, j)] = irregular.eta1_slope(tt0[tt], xpt, ypt) + swl;
-							if (irregular.order >= 2)
-								ETA[tt * nnodes + nid(i, j)] += irregular.eta2_slope(tt0[tt], xpt, ypt);
-							double eta_temp = ETA[tt * nnodes + nid(i, j)];
-							for (int m = 0; m < nl; m++) {
-								double zpt0 = sigmaS2cart(ds*m, eta_temp, local_depth(xpt, ypt));
-								UVWP S = irregular.uvwp1_slope(tt0[tt], xpt, ypt, zpt0 - swl);
-								if (irregular.order >= 2) {
-									UVWP S2 = irregular.uvwp2_slope(tt0[tt], xpt, ypt, zpt0 - swl);
-									S.u += S2.u; S.v += S2.v; S.w += S2.w; S.p += S2.p;
-								}
-								UX[(tt * nnodes + nid(i, j)) * nl + m] = S.u;
-								UY[(tt * nnodes + nid(i, j)) * nl + m] = S.v;
-								UZ[(tt * nnodes + nid(i, j)) * nl + m] = S.w;
-								if (store_pressure)
-									P[(tt * nnodes + nid(i, j)) * nl + m] = S.p;
-							}
-							continue;
-						}
-
-						ETA[tt * nnodes + nid(i, j)] = irregular.eta1(tt0[tt], xpt, ypt) + irregular.eta2(tt0[tt], xpt, ypt) + swl;
-
-						double eta_temp = ETA[tt * nnodes + nid(i, j)];
-
-						double PHI0_dxdz = irregular.phi1_dxdz(tt0[tt], xpt, ypt);
-						double PHI0_dydz = irregular.phi1_dydz(tt0[tt], xpt, ypt);
-						double PHI0_dzdz = irregular.phi1_dzdz(tt0[tt], xpt, ypt);
-
-						for (int m = 0; m < nl; m++) {
-							double zpt0 = sigmaS2cart(ds*m, eta_temp, local_depth(xpt, ypt));
-							double zpt0max = std::max(0., zpt0 - swl);
-							double zpt0min = std::min(0., zpt0); // swl already included in irregular class functions
-
-							//UX0[i * ny * nl + j * nl + m] = irregular.u1(t0, xpt, ypt, zpt0min) + irregular.u2(t0, xpt, ypt, zpt0min) + PHI0_dxdz * zpt0max;
-							//UY0[i * ny * nl + j * nl + m] = irregular.v1(t0, xpt, ypt, zpt0min) + irregular.v2(t0, xpt, ypt, zpt0min) + PHI0_dydz * zpt0max;
-							//UZ0[i * ny * nl + j * nl + m] = irregular.w1(t0, xpt, ypt, zpt0min) + irregular.w2(t0, xpt, ypt, zpt0min) + PHI0_dzdz * zpt0max;
-
-							UVWP U2 = irregular.uvw2(tt0[tt], xpt, ypt, zpt0min);
-							UX[(tt * nnodes + nid(i, j)) * nl + m] = irregular.u1(tt0[tt], xpt, ypt, zpt0min) + U2.u + PHI0_dxdz * zpt0max;
-							UY[(tt * nnodes + nid(i, j)) * nl + m] = irregular.v1(tt0[tt], xpt, ypt, zpt0min) + U2.v + PHI0_dydz * zpt0max;
-							UZ[(tt * nnodes + nid(i, j)) * nl + m] = irregular.w1(tt0[tt], xpt, ypt, zpt0min) + U2.w + PHI0_dzdz * zpt0max;
-							if (store_pressure)
-								P[(tt * nnodes + nid(i, j)) * nl + m] = irregular.dp(tt0[tt], xpt, ypt, zpt0);
-						}
-					}
+					if (fill_node(i, j))
+						fill_column(irregular, tt0[tt], tt, i, j);
 				}
 			}
 		}
@@ -1345,20 +1352,26 @@ void lsGridSpline::initialize_kinematics_with_ignore(Irregular& irregular) {
 		cfdwm_mpi::allgather_columns_var(UX  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		cfdwm_mpi::allgather_columns_var(UY  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		cfdwm_mpi::allgather_columns_var(UZ  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Uds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Vds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Wds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		if (store_pressure)
+			{
 			cfdwm_mpi::allgather_columns_var(P + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			cfdwm_mpi::allgather_columns_var(Pds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		}
 	}
 	// Update derivatives
 	update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 	update_gradient_eta_dt(ETA, ETAdt);
-	update_gradient_dxdydz(UX, Udx, Udy, Uds);
+	update_gradient_dxdy(UX, Udx, Udy);
 	update_gradient_dt(UX, Udt);
-	update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+	update_gradient_dxdy(UY, Vdx, Vdy);
 	update_gradient_dt(UY, Vdt);
-	update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+	update_gradient_dxdy(UZ, Wdx, Wdy);
 	update_gradient_dt(UZ, Wdt);
 	if (store_pressure) {
-		update_gradient_dxdydz(P, Pdx, Pdy, Pds);
+		update_gradient_dxdy(P, Pdx, Pdy);
 		update_gradient_dt(P, Pdt);
 	}
 
@@ -1375,6 +1388,74 @@ void lsGridSpline::initialize_kinematics_with_ignore(Irregular& irregular) {
 }
 
 // When called, updates the arrays storing surface elevation and kinematics data for timestep t0 = t1, t1 = t1+dt
+void lsGridSpline::jump_to(Irregular& irregular, double t_new)
+{
+	const double n = std::floor((t_new - t0) / dt + 1e-9);
+	if (n < 1.) return;
+	fill_all = false;
+	if (!compacted) compact();
+	t0 += n * dt;
+	tstep = 0;   // the ring index restarts as after the initial fill
+	// At tstep 0 the time derivatives use levels 1..3 only (one-sided at
+	// level 1, see update_gradient_dt), so level 0 is not filled: the first
+	// update() overwrites it.
+	double tt0[4] = {t0, t0, t0 + dt, t0 + 2 * dt};
+	double dd = omp_get_wtime();
+	if (sfft.enabled) {
+		for (int tt = 1; tt < 4; tt++)
+			sigma_fft_fill_level(irregular, tt0[tt], tt);
+	}
+	else {
+		int i0 = mpi_i0, i1 = mpi_i1;
+#pragma omp parallel
+		{
+#pragma omp for collapse(2)
+			for (int tt = 1; tt < 4; tt++) {
+				for (int i = i0; i < i1; i++) {
+					for (int j = 0; j < ny; j++) {
+						if (fill_node(i, j))
+							fill_column(irregular, tt0[tt], tt, i, j);
+					}
+				}
+			}
+		}
+		for (int tt = 1; tt < 4; tt++) {
+			cfdwm_mpi::allgather_columns_var(ETA + (long)tt * nnodes, mpi_bounds, col_off, (long)1);
+			cfdwm_mpi::allgather_columns_var(UX  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			cfdwm_mpi::allgather_columns_var(UY  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			cfdwm_mpi::allgather_columns_var(UZ  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			cfdwm_mpi::allgather_columns_var(Uds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			cfdwm_mpi::allgather_columns_var(Vds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			cfdwm_mpi::allgather_columns_var(Wds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			if (store_pressure) {
+				cfdwm_mpi::allgather_columns_var(P + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+				cfdwm_mpi::allgather_columns_var(Pds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			}
+		}
+	}
+#pragma omp parallel
+	{
+		update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
+		update_gradient_eta_dt(ETA, ETAdt);
+		update_gradient_dxdy(UX, Udx, Udy);
+		update_gradient_dt(UX, Udt);
+		update_gradient_dxdy(UY, Vdx, Vdy);
+		update_gradient_dt(UY, Vdt);
+		update_gradient_dxdy(UZ, Wdx, Wdy);
+		update_gradient_dt(UZ, Wdt);
+		if (store_pressure) {
+			update_gradient_dxdy(P, Pdx, Pdy);
+			update_gradient_dt(P, Pdt);
+		}
+	}
+	if (dump_vtk) write_vtk(false);
+	if (cfdwm_mpi::rank() == 0)
+		std::cout << "lsGridSpline window jumped " << (int)n << " steps to t = " << t0
+			<< " .. " << (t0 + dt) << " s (" << (omp_get_wtime() - dd)
+			<< " sec; the skipped slices would have been multiplied by a zero ramp)"
+			<< std::endl;
+}
+
 void lsGridSpline::update(Irregular& irregular, double t_target)
 {
 	fill_all = false;
@@ -1412,14 +1493,14 @@ void lsGridSpline::update(Irregular& irregular, double t_target)
 		{
 			update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 			update_gradient_eta_dt(ETA, ETAdt);
-			update_gradient_dxdydz(UX, Udx, Udy, Uds);
+			update_gradient_dxdy(UX, Udx, Udy);
 			update_gradient_dt(UX, Udt);
-			update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+			update_gradient_dxdy(UY, Vdx, Vdy);
 			update_gradient_dt(UY, Vdt);
-			update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+			update_gradient_dxdy(UZ, Wdx, Wdy);
 			update_gradient_dt(UZ, Wdt);
 			if (store_pressure) {
-				update_gradient_dxdydz(P, Pdx, Pdy, Pds);
+				update_gradient_dxdy(P, Pdx, Pdy);
 				update_gradient_dt(P, Pdt);
 			}
 		}
@@ -1442,55 +1523,8 @@ void lsGridSpline::update(Irregular& irregular, double t_target)
 #pragma omp for collapse(2)
 		for (int j = 0; j < ny; j++) {
 			for (int i = i0; i < i1; i++) {
-				//std::cout << "j: " << j << std::endl;
-				double xpt = domain[0] + dx * i;
-				//std::cout << "processornum: " << omp_get_thread_num() << std::endl;
-				double ypt = domain[2] + dy * j;
-				if (fill_node(i, j)) {
-					if (irregular.seabed.active()) {
-						// variable bathymetry: slope-corrected first order
-						// + depth-local S&D second order; layers
-						// follow the local depth
-						ETA[tt * nnodes + nid(i, j)] = irregular.eta1_slope(t2, xpt, ypt) + swl;
-						if (irregular.order >= 2)
-							ETA[tt * nnodes + nid(i, j)] += irregular.eta2_slope(t2, xpt, ypt);
-						double eta_temp = ETA[tt * nnodes + nid(i, j)];
-						for (int m = 0; m < nl; m++) {
-							double zpt0 = sigmaS2cart(ds*m, eta_temp, local_depth(xpt, ypt));
-							UVWP S = irregular.uvwp1_slope(t2, xpt, ypt, zpt0 - swl);
-							if (irregular.order >= 2) {
-								UVWP S2 = irregular.uvwp2_slope(t2, xpt, ypt, zpt0 - swl);
-								S.u += S2.u; S.v += S2.v; S.w += S2.w; S.p += S2.p;
-							}
-							UX[(tt * nnodes + nid(i, j)) * nl + m] = S.u;
-							UY[(tt * nnodes + nid(i, j)) * nl + m] = S.v;
-							UZ[(tt * nnodes + nid(i, j)) * nl + m] = S.w;
-							if (store_pressure)
-								P[(tt * nnodes + nid(i, j)) * nl + m] = S.p;
-						}
-						continue;
-					}
-
-					ETA[tt * nnodes + nid(i, j)] = irregular.eta1(t2, xpt, ypt) + irregular.eta2(t2, xpt, ypt) + swl;
-					double eta_temp = ETA[tt * nnodes + nid(i, j)];
-
-					double PHI1_dxdz = irregular.phi1_dxdz(t2, xpt, ypt);
-					double PHI1_dydz = irregular.phi1_dydz(t2, xpt, ypt);
-					double PHI1_dzdz = irregular.phi1_dzdz(t2, xpt, ypt);
-
-					for (int m = 0; m < nl; m++) {
-						double zpt0 = sigmaS2cart(ds*m, eta_temp, local_depth(xpt, ypt));
-						double zpt1max = std::max(0., zpt0 - swl);
-						double zpt1min = std::min(0., zpt0); // swl already included in irregular class functions
-
-						UVWP U2 = irregular.uvw2(t2, xpt, ypt, zpt1min);
-						UX[(tt * nnodes + nid(i, j)) * nl + m] = irregular.u1(t2, xpt, ypt, zpt1min) + U2.u + PHI1_dxdz * zpt1max;
-						UY[(tt * nnodes + nid(i, j)) * nl + m] = irregular.v1(t2, xpt, ypt, zpt1min) + U2.v + PHI1_dydz * zpt1max;
-						UZ[(tt * nnodes + nid(i, j)) * nl + m] = irregular.w1(t2, xpt, ypt, zpt1min) + U2.w + PHI1_dzdz * zpt1max;
-						if (store_pressure)
-							P[(tt * nnodes + nid(i, j)) * nl + m] = irregular.dp(t2, xpt, ypt, zpt0);
-					}
-				}
+				if (fill_node(i, j))
+					fill_column(irregular, t2, tt, i, j);
 			}
 		}
 		
@@ -1502,21 +1536,27 @@ void lsGridSpline::update(Irregular& irregular, double t_target)
 	cfdwm_mpi::allgather_columns_var(UX  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 	cfdwm_mpi::allgather_columns_var(UY  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 	cfdwm_mpi::allgather_columns_var(UZ  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Uds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Vds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Wds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 	if (store_pressure)
-		cfdwm_mpi::allgather_columns_var(P + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		{
+			cfdwm_mpi::allgather_columns_var(P + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+			cfdwm_mpi::allgather_columns_var(Pds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		}
 
 	#pragma omp parallel
 	{
 		update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 		update_gradient_eta_dt(ETA, ETAdt);
-		update_gradient_dxdydz(UX, Udx, Udy, Uds);
+		update_gradient_dxdy(UX, Udx, Udy);
 		update_gradient_dt(UX, Udt);
-		update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+		update_gradient_dxdy(UY, Vdx, Vdy);
 		update_gradient_dt(UY, Vdt);
-		update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+		update_gradient_dxdy(UZ, Wdx, Wdy);
 		update_gradient_dt(UZ, Wdt);   // was missing: Wdt went stale after updates
 		if (store_pressure) {
-			update_gradient_dxdydz(P, Pdx, Pdy, Pds);
+			update_gradient_dxdy(P, Pdx, Pdy);
 			update_gradient_dt(P, Pdt);
 		}
 	}
@@ -1598,14 +1638,7 @@ void lsGridSpline::initialize_kinematics(SpectralWaveData* swd) {
 
 				double eta_temp = ETA[tt * nnodes + nid(i, j)];
 
-				for (int m = 0; m < nl; m++) {
-					double zpt0 = sigmaS2cart(ds * m, eta_temp, local_depth(xpt, ypt)); // CFD frame
-					double zpt_swd = std::min(zpt0 - swl, eta_swd);           // SWD frame, clamped at surface
-					vector_swd U = swd->GradPhi(xpt, ypt, zpt_swd);
-					UX[(tt * nnodes + nid(i, j)) * nl + m] = U.x;
-					UY[(tt * nnodes + nid(i, j)) * nl + m] = U.y;
-					UZ[(tt * nnodes + nid(i, j)) * nl + m] = U.z;
-				}
+				swd_column(swd, eta_swd, eta_temp, tt, i, j, xpt, ypt);
 			}
 		}
 	}
@@ -1617,15 +1650,18 @@ void lsGridSpline::initialize_kinematics(SpectralWaveData* swd) {
 		cfdwm_mpi::allgather_columns_var(UX  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		cfdwm_mpi::allgather_columns_var(UY  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		cfdwm_mpi::allgather_columns_var(UZ  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Uds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Vds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Wds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 	}
 	// Update derivatives (no swd access in here)
 	update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 	update_gradient_eta_dt(ETA, ETAdt);
-	update_gradient_dxdydz(UX, Udx, Udy, Uds);
+	update_gradient_dxdy(UX, Udx, Udy);
 	update_gradient_dt(UX, Udt);
-	update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+	update_gradient_dxdy(UY, Vdx, Vdy);
 	update_gradient_dt(UY, Vdt);
-	update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+	update_gradient_dxdy(UZ, Wdx, Wdy);
 	update_gradient_dt(UZ, Wdt);
 
 	if (dump_vtk) {
@@ -1676,14 +1712,7 @@ void lsGridSpline::initialize_kinematics_with_ignore(SpectralWaveData* swd) {
 
 					double eta_temp = ETA[tt * nnodes + nid(i, j)];
 
-					for (int m = 0; m < nl; m++) {
-						double zpt0 = sigmaS2cart(ds * m, eta_temp, local_depth(xpt, ypt)); // CFD frame
-						double zpt_swd = std::min(zpt0 - swl, eta_swd);           // SWD frame, clamped at surface
-						vector_swd U = swd->GradPhi(xpt, ypt, zpt_swd);
-						UX[(tt * nnodes + nid(i, j)) * nl + m] = U.x;
-						UY[(tt * nnodes + nid(i, j)) * nl + m] = U.y;
-						UZ[(tt * nnodes + nid(i, j)) * nl + m] = U.z;
-					}
+					swd_column(swd, eta_swd, eta_temp, tt, i, j, xpt, ypt);
 				}
 			}
 		}
@@ -1696,15 +1725,18 @@ void lsGridSpline::initialize_kinematics_with_ignore(SpectralWaveData* swd) {
 		cfdwm_mpi::allgather_columns_var(UX  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		cfdwm_mpi::allgather_columns_var(UY  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 		cfdwm_mpi::allgather_columns_var(UZ  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Uds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Vds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Wds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 	}
 	// Update derivatives (no swd access in here)
 	update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 	update_gradient_eta_dt(ETA, ETAdt);
-	update_gradient_dxdydz(UX, Udx, Udy, Uds);
+	update_gradient_dxdy(UX, Udx, Udy);
 	update_gradient_dt(UX, Udt);
-	update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+	update_gradient_dxdy(UY, Vdx, Vdy);
 	update_gradient_dt(UY, Vdt);
-	update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+	update_gradient_dxdy(UZ, Wdx, Wdy);
 	update_gradient_dt(UZ, Wdt);
 
 	if (dump_vtk) {
@@ -1753,14 +1785,7 @@ void lsGridSpline::update(SpectralWaveData* swd, double t_target)
 
 				double eta_temp = ETA[tt * nnodes + nid(i, j)];
 
-				for (int m = 0; m < nl; m++) {
-					double zpt0 = sigmaS2cart(ds * m, eta_temp, local_depth(xpt, ypt)); // CFD frame
-					double zpt_swd = std::min(zpt0 - swl, eta_swd);           // SWD frame, clamped at surface
-					vector_swd U = swd->GradPhi(xpt, ypt, zpt_swd);
-					UX[(tt * nnodes + nid(i, j)) * nl + m] = U.x;
-					UY[(tt * nnodes + nid(i, j)) * nl + m] = U.y;
-					UZ[(tt * nnodes + nid(i, j)) * nl + m] = U.z;
-				}
+				swd_column(swd, eta_swd, eta_temp, tt, i, j, xpt, ypt);
 			}
 		}
 	}
@@ -1771,16 +1796,19 @@ void lsGridSpline::update(SpectralWaveData* swd, double t_target)
 	cfdwm_mpi::allgather_columns_var(UX  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 	cfdwm_mpi::allgather_columns_var(UY  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 	cfdwm_mpi::allgather_columns_var(UZ  + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Uds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Vds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
+		cfdwm_mpi::allgather_columns_var(Wds + (long)tt * nnodes * nl, mpi_bounds, col_off, (long)nl);
 
 	#pragma omp parallel
 	{
 		update_gradient_eta_dxdy(ETA, ETAdx, ETAdy);
 		update_gradient_eta_dt(ETA, ETAdt);
-		update_gradient_dxdydz(UX, Udx, Udy, Uds);
+		update_gradient_dxdy(UX, Udx, Udy);
 		update_gradient_dt(UX, Udt);
-		update_gradient_dxdydz(UY, Vdx, Vdy, Vds);
+		update_gradient_dxdy(UY, Vdx, Vdy);
 		update_gradient_dt(UY, Vdt);
-		update_gradient_dxdydz(UZ, Wdx, Wdy, Wds);
+		update_gradient_dxdy(UZ, Wdx, Wdy);
 		update_gradient_dt(UZ, Wdt);
 	}
 

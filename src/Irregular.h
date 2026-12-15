@@ -8,6 +8,7 @@
 #include <mutex>
 #include <atomic>
 #include <memory>
+#include <limits>
 #include "seabed.h"
 #ifndef SMALL
 #define SMALL 1.e-12
@@ -34,10 +35,11 @@ struct PairCacheEntry {
     bool has_minus;
 
     // Sharma & Dean truncation flag: ki+km <= kmax. The S&D evaluation
-    // paths (eta2, uvw2, factored) drop sum interactions beyond kmax; the
-    // smit velocity/pressure paths must NOT (their first-order stretching
-    // and chain content cannot be truncated per-pair, so consistency
-    // requires the full pair set).
+    // paths (eta2, uvw2 direct and factored, and through uvw2 the pointwise
+    // u2/v2/w2/dp2) drop cross sum interactions beyond kmax and keep every
+    // diagonal (own Stokes harmonic); the smit velocity/pressure paths must
+    // NOT truncate (their first-order stretching and chain content cannot
+    // be truncated per-pair, so consistency requires the full pair set).
     bool kmax_plus;
 
     double gamma_nm;
@@ -127,8 +129,74 @@ public:
     std::vector<double> cosh2kd_cache;
     std::vector<double> phase0_cache;
 	double kmax_cache = 0.0;
+	// Sum-interaction limit of the Sharma & Dean path (keyword
+	// sum_interaction_limit): cross pairs with k_i + k_m above it are
+	// dropped. -1 = auto (the largest wavenumber of the component set, the
+	// rule for wide-banded spectra with fat tails), 0 = off (every pair,
+	// needed for narrow or bichromatic sets where the sum harmonic of the
+	// two components IS the second-order field), > 0 = that wavenumber.
+	double sum_limit = -1.;
+	inline double sum_limit_k(double kmax_set) const {
+		return sum_limit < 0. ? kmax_set
+			: (sum_limit == 0. ? std::numeric_limits<double>::infinity() : sum_limit);
+	}
 
 	std::vector<PairCacheEntry> pair_cache;
+
+	// Uniform, depth-independent ambient current U = (Ux, Uy) in the
+	// domain frame. A uniform current is a Galilean transformation of the
+	// second-order problem: in the frame moving with U the theory is
+	// unchanged, and the laboratory-frame field follows by evaluating at
+	// x - U (t - tofmax) (the frames coincide at the focus time, so a
+	// group focused at fpoint/tofmax stays focused there). In the phase
+	// this is the Doppler shift omega_abs = sigma + k.U with the intrinsic
+	// sigma from the unchanged dispersion relation; every amplitude factor
+	// and interaction coefficient keeps its intrinsic argument (omega[]
+	// IS the intrinsic frequency throughout this class), and the pressure
+	// is Galilean invariant up to the constant rho |U|^2 / 2, which is not
+	// wave induced and is not returned. The lattice and the FFT path are
+	// untouched: only the temporal phasor changes. The wave velocity
+	// returned by u()/v() is the moving-frame value; the caller adds U.
+	double Ux = 0., Uy = 0.;
+	bool current_explicit = false;  // U from the 'current' keyword (not from [current data])
+	bool omega_absolute = true;     // omega-primary input: the OMEGA column is the absolute (fixed observer) frequency
+	std::vector<double> kU;         // k_i . U per component [rad/s], all zero without current
+	bool has_current() const { return Ux != 0. || Uy != 0.; }
+	// kU, kcx, kcy from k, theta, mtheta and U; must run after k is final
+	void rebuild_doppler();
+
+	// Time-varying Doppler current (v3.8.2). Ux, Uy above is the REFERENCE
+	// current, the (unramped) value at tofmax, which fixes the wavenumbers
+	// of an absolute-frequency input. The moving-frame displacement
+	//   X(t) = int_tofmax^t U(tau) dtau
+	// replaces U (t - tofmax) in every phase, so a ramped current (the
+	// [ramps] current ramp) or a slowly varying boundary-mean current from
+	// [current data] enters the phase advance at every time while the
+	// wavenumber lattice stays fixed. The frames coincide at tofmax. Without
+	// a table (constant unramped U) X(t) = U (t - tofmax) exactly, as before.
+	// U(t) is piecewise linear between the table nodes and constant beyond
+	// them; the displacement is its exact integral.
+	std::vector<double> kcx, kcy;   // k_i cos th_i, k_i sin th_i (domain frame)
+	struct DopplerTable {
+		std::vector<double> t, Ux, Uy, X, Y;   // nodes, U at the nodes, cumulative displacement
+	} dop;
+	void set_doppler_table(const std::vector<double>& t,
+		const std::vector<double>& ux, const std::vector<double>& uy);
+	void doppler_displacement(double t, double& X, double& Y) const;
+	// the Doppler current at time t (ramped), as used in the phase advance
+	void doppler_current(double t, double& ux, double& uy) const;
+	// phase advance of component i at time t: k_i . X(t)
+	inline double kUt(int i, double t) const {
+		if (!has_current()) return 0.;
+		double X, Y;
+		doppler_displacement(t, X, Y);
+		return kcx[i] * X + kcy[i] * Y;
+	}
+	// wavenumber of a component with ABSOLUTE frequency om_abs propagating
+	// with U.khat = Up at depth h: (om_abs - k Up)^2 = g k tanh(k h) on the
+	// branch with positive intrinsic frequency. Returns false when no such
+	// branch exists (blocking by an opposing current)
+	bool doppler_k(double om_abs, double Up, double h, double& kk) const;
 
     void rebuild_component_cache();
 	void rebuild_second_order_cache();
@@ -176,7 +244,7 @@ public:
 	void fact_build_uvw(FactCoeffs& c, double t);
 	double eta2_factored_eval(const FactCoeffs& c, double xx, double yy);
 	UVWP uvw2_factored_eval(const FactCoeffs& c, double xx, double yy,
-	                        double zz);
+	                        double zz, UVWP* dz = nullptr);
 
 	void print();
 
@@ -192,11 +260,22 @@ public:
 	// second order
 	double eta2(double t, double xx, double yy);
 	double eta2_full(double t, double xx, double yy); // no kmax truncation (smit path)
+	// u2/v2/w2/dp2 are wrappers around uvw2, so the pointwise API and the
+	// lsgrid nodes carry the same S&D truncation (dw_cutoff, bandwidth,
+	// k_i + k_m <= kmax on the sum interactions, diagonal kept)
 	double u2(double t, double xx, double yy, double zz);
 	double v2(double t, double xx, double yy, double zz);
 	double w2(double t, double xx, double yy, double zz);
-	double dp2(double t, double xx, double yy, double zz);
-	UVWP uvw2(double t, double xx, double yy, double zz);
+	// dz (optional) receives the analytic vertical derivative d/dz of the
+	// returned quantities, accumulated in the same pass: every term carries
+	// cosh(k(z+h)) or sinh(k(z+h)), whose derivatives are k sinh and k cosh,
+	// both already evaluated. The lsgrid stores these as exact vertical
+	// slopes without any additional field evaluation.
+	double dp2(double t, double xx, double yy, double zz, double* dz = nullptr);
+	UVWP uvw2(double t, double xx, double yy, double zz, UVWP* dz = nullptr);
+	// first-order u, v, w and dynamic pressure in one pass: the same sums as
+	// u1/v1/w1/dp1 with a single phase evaluation per component
+	UVWP uvw1(double t, double xx, double yy, double zz, UVWP* dz = nullptr);
 
 	// gradients
 	double phi1_dxdz(double t, double xx, double yy); /* vertical velocity gradient at z=0 for velocity component U */
@@ -218,7 +297,7 @@ public:
 	// local wavenumber from om^2 = g k tanh(k h) (Newton)
 	double dispersion_k(double om, double h) const;
 	// slope-corrected first-order kinematics; zz measured from swl
-	UVWP uvwp1_slope(double t, double xx, double yy, double zz);
+	UVWP uvwp1_slope(double t, double xx, double yy, double zz, UVWP* dz = nullptr);
 	// first-order elevation with LOCAL wavenumbers in the phase (the
 	// dynamic surface BC of the slope-corrected potential; F(0) = 1
 	// exactly, so no slope term remains at z = 0). Must be used instead
@@ -255,7 +334,7 @@ public:
 	};
 	void build_local_pair_set(double h, LocalPairSet& s) const;
 	double eta2_slope(double t, double xx, double yy);
-	UVWP uvwp2_slope(double t, double xx, double yy, double zz);
+	UVWP uvwp2_slope(double t, double xx, double yy, double zz, UVWP* dz = nullptr);
 
 	// main kinematics functions
 	double eta(double t, double x, double y);

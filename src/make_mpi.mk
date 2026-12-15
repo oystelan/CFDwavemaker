@@ -16,12 +16,29 @@ CCFLAGS := -O2 -fPIC -pthread -std=c++11 -DMPI_enable=1 -DOMPI_SKIP_MPICXX -DSWD
 LDFLAGS := -L./ -L../swd/lib
 LIBS += -lm -lgfortran
 
+# netCDF reader for the [current data] section (NorKyst800 files). Default
+# on; needs libnetcdf (hint: nc-config --cflags --libs). With
+# NETCDF_enable=0 the section is still parsed but refused at initialization.
+# Every MPI rank reads the (small) file itself; no communication is involved.
+# Clients linking the STATIC library must add -lnetcdf themselves.
+NETCDF_enable ?= 1
+ifeq ($(NETCDF_enable),1)
+CCFLAGS += -DNETCDF_enable=1
+LIBS += -lnetcdf
+endif
+
 TARGETS:= CFDwavemaker
 TARGETS_SHARED_MPI:= $(addsuffix _v$(VERSION)_mpi.so, $(TARGETS))
 TARGETS_STATIC_MPI:= $(addsuffix _v$(VERSION)_mpi.a, $(TARGETS))
 
-MAINS  := $(addsuffix .o, $(TARGETS) )
-OBJ    := Stokes5.o FentonStream.o Irregular.o Utils.o Wavemaker.o SpectralWaveData.o input_reader.o lsgrid_spline.o sigma_fft.o fftw_stubs.o seabed.o probes.o $(MAINS)
+# Object files carry a .mpi.o suffix so they never collide with the OpenMP
+# build's plain .o files in the same directory. Before this, a
+# `make -f make_mpi.mk` after `make -f make_openmp.mk` found the OpenMP
+# objects up to date and silently packed them (compiled WITHOUT
+# MPI_enable) into the "mpi" library: every rank then behaved as rank 0 of
+# 1, parsed the whole [seabed] mesh itself and printed the full log.
+SRC    := Stokes5 FentonStream Irregular Utils Wavemaker SpectralWaveData input_reader lsgrid_spline sigma_fft fftw_stubs seabed current probes $(TARGETS)
+OBJ    := $(addsuffix .mpi.o, $(SRC))
 
 .PHONY: clean mpi
 
@@ -32,7 +49,7 @@ clean:
 
 mpi: $(TARGETS_SHARED_MPI) $(TARGETS_STATIC_MPI)
 
-$(OBJ):: %.o : %.cpp
+$(OBJ):: %.mpi.o : %.cpp
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -c -o $@ $< $(CCFLAGS) $(EXTRA_FLAGS)
 

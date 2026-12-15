@@ -221,6 +221,12 @@ public:
 	void initialize_kinematics(Irregular& irregular);
 	void initialize_kinematics_with_ignore(Irregular& irregular);
 	void update(Irregular& irregular, double t_target);
+	// Move the stored time window to t_new without filling the slices in
+	// between (v3.8.2): the four levels are re-seeded about the lattice time
+	// at or below t_new, as the initial fill does. Used when the wave ramp
+	// keeps the field at zero until a start time. No-op when t_new is
+	// within one dt of the window.
+	void jump_to(Irregular& irregular, double t_new);
 
 #if SWD_enable
 	// SWD as kinematics source: sample the swd field onto the grid.
@@ -232,6 +238,10 @@ public:
 	void initialize_kinematics(SpectralWaveData* swd);
 	void initialize_kinematics_with_ignore(SpectralWaveData* swd);
 	void update(SpectralWaveData* swd, double t_target);
+	// fills UX/UY/UZ and the slopes of one node at time slot tt from the SWD
+	// field (one-sided differences at the top and bottom layers)
+	void swd_column(SpectralWaveData* swd, double eta_swd, double eta_temp,
+	                int tt, int i, int j, double xpt, double ypt);
 #endif
 
 	void set_ignore();
@@ -239,7 +249,41 @@ public:
 	void update_gradient_dt(double* data, double* graddt);
 	void update_gradient_eta_dt(double* data, double* graddt);
 	void update_gradient_eta_dxdy(double* eta, double* gradx,double* grady);
-	void update_gradient_dxdydz(double* data, double* gradx, double* grady, double* gradz);
+	void update_gradient_dxdy(double* data, double* gradx, double* grady);
+
+	/* Vertical slopes (Uds, Vds, Wds, Pds) are NOT finite differences of the
+	   stored layers. They hold the derivative of the kinematics with respect
+	   to the computational layer coordinate u (uniform, ds = 1/(nl-1)), taken
+	   from the analytic field itself. With exact nodal slopes the cubic
+	   Hermite reconstruction is fourth order instead of the third-order
+	   Catmull-Rom that grid differences give, which is 20 to 60 times less
+	   error at the same layer count on a deep-water profile, and it is the
+	   scheme that layer_stretch.h::hermite_cost assumes when it picks
+	   stretch_beta and the automatic layer count. The slopes are stored per
+	   time slot (4 slots, like the fields) and filled together with them:
+	   pointwise paths -> the theory functions return d/dz in the same pass
+	     (Irregular::uvw1/uvw2/dp2 and the seabed variants take a dz output),
+	     converted to d/du by the chain rule with layer_stretch::dsigma_du; no
+	     additional field evaluation (a few products per pair term);
+	   sigma-FFT path -> SigmaFFTFill::fill returns the analytic d/ds of every
+	     layer field alongside the values (one extra set of transforms per
+	     layer, v3.8.3; v3.8.2 filled three sigma levels per layer and
+	     differenced them, tripling the fill), converted to d/du with
+	     layer_stretch::dsigma_du;
+	   SWD -> tight central difference u +- SLOPE_DU of the field (three
+	     evaluations per layer), exact to about 1e-6 relative. */
+	static constexpr double SLOPE_DU = 1.0e-5;
+	// pointwise evaluator for one node: kinematics (u, v, w, p) of the
+	// second-order field at computational layer coordinate ucoord of the
+	// column (xpt, ypt) with surface eta_temp, and their derivatives d/dz in
+	// dz; phi0 = {phi1_dxdz, phi1_dydz, phi1_dzdz, dp1_dz} at z = 0 for the
+	// Taylor extension above swl (ignored on the seabed path)
+	void node_uvwp(Irregular& irregular, double t, double xpt, double ypt,
+	               double eta_temp, double ucoord, const double* phi0,
+	               UVWP& out, UVWP& dz);
+	// fills UX/UY/UZ/P and the exact slopes Uds/Vds/Wds/Pds of one node at
+	// time slot tt from three node_uvwp evaluations per layer
+	void fill_column(Irregular& irregular, double t, int tt, int i, int j);
 
 	// Grid interpolation functions. Returns {eta, u, v, w}; with
 	// with_pressure set (requires store_pressure) a 5th element is

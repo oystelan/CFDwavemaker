@@ -49,44 +49,148 @@ bool Seabed::load(const std::string& path, double zshift,
 	warned_outside_ = false;
 	noutside_ = 0;
 
+	gb_set_ = false;
+	warned_crop_ = false;
+	ntri_total_ = 0;
+
 #if defined(MPI_enable)
-	/* Parse and weld on rank 0 only, then broadcast the compact final
-	   mesh. N ranks concurrently parsing a large ascii OBJ (transient
-	   parse + weld buffers run ~3x the final arrays) is what used to
-	   surge node memory at init. The broadcast arrays answer queries
-	   exactly like a local load; the bin index is rebuilt locally
-	   (cheap O(ntri)). */
+	/* Parse and weld on rank 0 only. N ranks concurrently parsing a large
+	   ascii OBJ (transient parse + weld buffers run ~3x the final arrays)
+	   is what used to surge node memory at init.
+
+	   Distribution: when any rank has set a crop box (set_crop, driven
+	   by wave_SetSeabedCrop from the linked solver's per-rank subdomain)
+	   rank 0 sends every rank only the triangles its box needs, one rank
+	   at a time, and finally crops its own copy. Otherwise the compact
+	   final mesh is broadcast as before. Either way the bin index is
+	   rebuilt locally (cheap O(ntri)). */
 	if (cfdwm_mpi::active() && cfdwm_mpi::size() > 1) {
+		const int nr = cfdwm_mpi::size(), me = cfdwm_mpi::rank();
 		int root_ok = 0;
-		if (cfdwm_mpi::rank() == 0)
+		if (me == 0)
 			root_ok = load_local(path, xshift, yshift) ? 1 : 0;
 		MPI_Bcast(&root_ok, 1, MPI_INT, 0, cfdwm_mpi::comm());
 		if (!root_ok) return false;
-		long n[2] = { (long)vx_.size(), (long)tri_.size() };
-		MPI_Bcast(n, 2, MPI_LONG, 0, cfdwm_mpi::comm());
-		if (cfdwm_mpi::rank() != 0) {
+		// full-mesh footprint, depth range and size from rank 0
+		double gg[6] = { 0., 0., 0., 0., 0., 0. };
+		long ntot = 0;
+		if (me == 0) {
+			gg[0] = bx0_; gg[1] = bx0_ + nbx_ * bdx_;
+			gg[2] = by0_; gg[3] = by0_ + nby_ * bdy_;
+			gg[4] = hmin_; gg[5] = hmax_;
+			ntot = (long)(tri_.size() / 3);
+		}
+		MPI_Bcast(gg, 6, MPI_DOUBLE, 0, cfdwm_mpi::comm());
+		MPI_Bcast(&ntot, 1, MPI_LONG, 0, cfdwm_mpi::comm());
+		for (int i = 0; i < 4; i++) gb_[i] = gg[i];
+		gb_set_ = true;
+		hmin_ = gg[4]; hmax_ = gg[5];
+		ntri_total_ = (size_t)ntot;
+
+		// every rank's crop box (flag, x0, x1, y0, y1), margin included
+		std::vector<double> boxes(5 * nr, 0.);
+		double mine[5] = { crop_set_ ? 1. : 0.,
+			crop_[0] - crop_margin_, crop_[1] + crop_margin_,
+			crop_[2] - crop_margin_, crop_[3] + crop_margin_ };
+		MPI_Allgather(mine, 5, MPI_DOUBLE, boxes.data(), 5, MPI_DOUBLE,
+			cfdwm_mpi::comm());
+		bool any_crop = false;
+		for (int r = 0; r < nr; r++)
+			if (boxes[5 * r] > 0.) any_crop = true;
+
+		if (!any_crop) {
+			long n[2] = { (long)vx_.size(), (long)tri_.size() };
+			MPI_Bcast(n, 2, MPI_LONG, 0, cfdwm_mpi::comm());
+			if (me != 0) {
+				vx_.resize(n[0]); vy_.resize(n[0]); vz_.resize(n[0]);
+				nx_.resize(n[0]); ny_.resize(n[0]); nz_.resize(n[0]);
+				tri_.resize(n[1]);
+			}
+			MPI_Bcast(vx_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
+			MPI_Bcast(vy_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
+			MPI_Bcast(vz_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
+			MPI_Bcast(nx_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
+			MPI_Bcast(ny_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
+			MPI_Bcast(nz_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
+			MPI_Bcast(tri_.data(), n[1], MPI_INT, 0, cfdwm_mpi::comm());
+			if (me != 0)
+				build_bins();
+		}
+		else if (me == 0) {
+			// serve the other ranks their subsets, one at a time (peak
+			// memory on rank 0 = full mesh + one subset)
+			for (int r = 1; r < nr; r++) {
+				std::vector<double> cvx, cvy, cvz, cnx, cny, cnz;
+				std::vector<int> ctri;
+				const std::vector<double>* pvx = &vx_; const std::vector<double>* pvy = &vy_;
+				const std::vector<double>* pvz = &vz_; const std::vector<double>* pnx = &nx_;
+				const std::vector<double>* pny = &ny_; const std::vector<double>* pnz = &nz_;
+				const std::vector<int>* ptri = &tri_;
+				if (boxes[5 * r] > 0.) {
+					crop_arrays(boxes[5 * r + 1], boxes[5 * r + 2],
+						boxes[5 * r + 3], boxes[5 * r + 4],
+						cvx, cvy, cvz, cnx, cny, cnz, ctri);
+					pvx = &cvx; pvy = &cvy; pvz = &cvz;
+					pnx = &cnx; pny = &cny; pnz = &cnz; ptri = &ctri;
+				}
+				long n[2] = { (long)pvx->size(), (long)ptri->size() };
+				MPI_Send(n, 2, MPI_LONG, r, 100, cfdwm_mpi::comm());
+				if (n[0] > 0) {
+					MPI_Send(pvx->data(), (int)n[0], MPI_DOUBLE, r, 101, cfdwm_mpi::comm());
+					MPI_Send(pvy->data(), (int)n[0], MPI_DOUBLE, r, 102, cfdwm_mpi::comm());
+					MPI_Send(pvz->data(), (int)n[0], MPI_DOUBLE, r, 103, cfdwm_mpi::comm());
+					MPI_Send(pnx->data(), (int)n[0], MPI_DOUBLE, r, 104, cfdwm_mpi::comm());
+					MPI_Send(pny->data(), (int)n[0], MPI_DOUBLE, r, 105, cfdwm_mpi::comm());
+					MPI_Send(pnz->data(), (int)n[0], MPI_DOUBLE, r, 106, cfdwm_mpi::comm());
+					MPI_Send(ptri->data(), (int)n[1], MPI_INT, r, 107, cfdwm_mpi::comm());
+				}
+			}
+			if (boxes[0] > 0.)
+				apply_crop(boxes[1], boxes[2], boxes[3], boxes[4]);
+		}
+		else {
+			long n[2] = { 0, 0 };
+			MPI_Recv(n, 2, MPI_LONG, 0, 100, cfdwm_mpi::comm(), MPI_STATUS_IGNORE);
 			vx_.resize(n[0]); vy_.resize(n[0]); vz_.resize(n[0]);
 			nx_.resize(n[0]); ny_.resize(n[0]); nz_.resize(n[0]);
 			tri_.resize(n[1]);
-		}
-		MPI_Bcast(vx_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
-		MPI_Bcast(vy_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
-		MPI_Bcast(vz_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
-		MPI_Bcast(nx_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
-		MPI_Bcast(ny_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
-		MPI_Bcast(nz_.data(), n[0], MPI_DOUBLE, 0, cfdwm_mpi::comm());
-		MPI_Bcast(tri_.data(), n[1], MPI_INT, 0, cfdwm_mpi::comm());
-		double hh[2] = { hmin_, hmax_ };
-		MPI_Bcast(hh, 2, MPI_DOUBLE, 0, cfdwm_mpi::comm());
-		hmin_ = hh[0]; hmax_ = hh[1];
-		if (cfdwm_mpi::rank() != 0)
+			if (n[0] > 0) {
+				MPI_Recv(vx_.data(), (int)n[0], MPI_DOUBLE, 0, 101, cfdwm_mpi::comm(), MPI_STATUS_IGNORE);
+				MPI_Recv(vy_.data(), (int)n[0], MPI_DOUBLE, 0, 102, cfdwm_mpi::comm(), MPI_STATUS_IGNORE);
+				MPI_Recv(vz_.data(), (int)n[0], MPI_DOUBLE, 0, 103, cfdwm_mpi::comm(), MPI_STATUS_IGNORE);
+				MPI_Recv(nx_.data(), (int)n[0], MPI_DOUBLE, 0, 104, cfdwm_mpi::comm(), MPI_STATUS_IGNORE);
+				MPI_Recv(ny_.data(), (int)n[0], MPI_DOUBLE, 0, 105, cfdwm_mpi::comm(), MPI_STATUS_IGNORE);
+				MPI_Recv(nz_.data(), (int)n[0], MPI_DOUBLE, 0, 106, cfdwm_mpi::comm(), MPI_STATUS_IGNORE);
+				MPI_Recv(tri_.data(), (int)n[1], MPI_INT, 0, 107, cfdwm_mpi::comm(), MPI_STATUS_IGNORE);
+			}
 			build_bins();
+		}
+		if (any_crop) {
+			// report the spread of the per-rank subsets (rank 0 prints)
+			long mine_n = (long)(tri_.size() / 3), lo = 0, hi = 0;
+			MPI_Reduce(&mine_n, &lo, 1, MPI_LONG, MPI_MIN, 0, cfdwm_mpi::comm());
+			MPI_Reduce(&mine_n, &hi, 1, MPI_LONG, MPI_MAX, 0, cfdwm_mpi::comm());
+			cfdwm_mpi::out() << "Seabed cropped per rank: " << ntri_total_
+				<< " triangles in the file, each rank keeps " << lo << " .. "
+				<< hi << " (its subdomain plus a " << crop_margin_
+				<< " m margin)." << std::endl;
+		}
 	}
-	else if (!load_local(path, xshift, yshift))
-		return false;
+	else {
+		if (!load_local(path, xshift, yshift))
+			return false;
+		ntri_total_ = tri_.size() / 3;
+		if (crop_set_)
+			apply_crop(crop_[0] - crop_margin_, crop_[1] + crop_margin_,
+				crop_[2] - crop_margin_, crop_[3] + crop_margin_);
+	}
 #else
 	if (!load_local(path, xshift, yshift))
 		return false;
+	ntri_total_ = tri_.size() / 3;
+	if (crop_set_)
+		apply_crop(crop_[0] - crop_margin_, crop_[1] + crop_margin_,
+			crop_[2] - crop_margin_, crop_[3] + crop_margin_);
 #endif
 	// unique per successful load (single-threaded init): invalidates any
 	// thread-local locate memo pointing at a previous mesh
@@ -96,6 +200,66 @@ bool Seabed::load(const std::string& path, double zshift,
 	loaded_ = true;
 	active_ = true;
 	return true;
+}
+
+void Seabed::set_crop(double x0, double x1, double y0, double y1,
+	double margin) {
+	crop_[0] = std::min(x0, x1); crop_[1] = std::max(x0, x1);
+	crop_[2] = std::min(y0, y1); crop_[3] = std::max(y0, y1);
+	crop_margin_ = margin > 0. ? margin : 0.;
+	crop_set_ = true;
+}
+
+void Seabed::crop_arrays(double x0, double x1, double y0, double y1,
+	std::vector<double>& cvx, std::vector<double>& cvy,
+	std::vector<double>& cvz, std::vector<double>& cnx,
+	std::vector<double>& cny, std::vector<double>& cnz,
+	std::vector<int>& ctri) const {
+	const size_t nv = vx_.size(), ntri = tri_.size() / 3;
+	std::vector<int> remap(nv, -1);
+	ctri.clear();
+	int nkept = 0;
+	for (size_t t = 0; t < ntri; t++) {
+		const int a = tri_[3 * t], b = tri_[3 * t + 1], c = tri_[3 * t + 2];
+		const double txmin = std::min(vx_[a], std::min(vx_[b], vx_[c]));
+		const double txmax = std::max(vx_[a], std::max(vx_[b], vx_[c]));
+		const double tymin = std::min(vy_[a], std::min(vy_[b], vy_[c]));
+		const double tymax = std::max(vy_[a], std::max(vy_[b], vy_[c]));
+		if (txmax < x0 || txmin > x1 || tymax < y0 || tymin > y1)
+			continue;
+		const int v[3] = { a, b, c };
+		for (int k = 0; k < 3; k++) {
+			if (remap[v[k]] < 0) remap[v[k]] = nkept++;
+			ctri.push_back(remap[v[k]]);
+		}
+	}
+	cvx.assign(nkept, 0.); cvy.assign(nkept, 0.); cvz.assign(nkept, 0.);
+	cnx.assign(nkept, 0.); cny.assign(nkept, 0.); cnz.assign(nkept, 0.);
+	for (size_t i = 0; i < nv; i++) {
+		const int j = remap[i];
+		if (j < 0) continue;
+		cvx[j] = vx_[i]; cvy[j] = vy_[i]; cvz[j] = vz_[i];
+		cnx[j] = nx_[i]; cny[j] = ny_[i]; cnz[j] = nz_[i];
+	}
+}
+
+void Seabed::apply_crop(double x0, double x1, double y0, double y1) {
+	if (!gb_set_) {
+		// remember the full footprint before the bin index shrinks
+		gb_[0] = bx0_; gb_[1] = bx0_ + nbx_ * bdx_;
+		gb_[2] = by0_; gb_[3] = by0_ + nby_ * bdy_;
+		gb_set_ = true;
+	}
+	std::vector<double> cvx, cvy, cvz, cnx, cny, cnz;
+	std::vector<int> ctri;
+	crop_arrays(x0, x1, y0, y1, cvx, cvy, cvz, cnx, cny, cnz, ctri);
+	vx_.swap(cvx); vy_.swap(cvy); vz_.swap(cvz);
+	nx_.swap(cnx); ny_.swap(cny); nz_.swap(cnz);
+	tri_.swap(ctri);
+	vx_.shrink_to_fit(); vy_.shrink_to_fit(); vz_.shrink_to_fit();
+	nx_.shrink_to_fit(); ny_.shrink_to_fit(); nz_.shrink_to_fit();
+	tri_.shrink_to_fit();
+	build_bins();
 }
 
 bool Seabed::load_local(const std::string& path, double xshift, double yshift) {
@@ -414,6 +578,14 @@ bool Seabed::finalize(const std::string& path) {
 
 void Seabed::build_bins() {
 	size_t ntri = tri_.size() / 3;
+	if (ntri == 0) {
+		// a cropped subset with no triangles (subdomain outside the mesh):
+		// every query is "outside", reported by locate()
+		nbx_ = nby_ = 0;
+		bx0_ = by0_ = 0.; bdx_ = bdy_ = 1.;
+		bins_.clear();
+		return;
+	}
 	bx0_ = vx_[tri_[0]]; by0_ = vy_[tri_[0]];
 	double x1 = bx0_, y1 = by0_;
 	for (size_t t = 0; t < tri_.size(); t++) {
@@ -578,6 +750,23 @@ int Seabed::locate(double x, double y, double wgt[3], bool& outside) const {
 		outside = m.outside;
 		return m.t;
 	}
+	if (tri_.empty()) {
+		fprintf(stderr, "[rank %d] Seabed ERROR: no bathymetry triangles on "
+			"this process -- its crop box (wave_SetSeabedCrop / subdomain) "
+			"lies entirely outside the [seabed] mesh.\n", cfdwm_mpi::rank());
+		cfdwm_mpi::abort(1);
+	}
+	if (crop_set_ && !warned_crop_
+			&& (x < crop_[0] || x > crop_[1] || y < crop_[2] || y > crop_[3])) {
+		warned_crop_ = true;
+		fprintf(stderr, "[rank %d] Seabed WARNING: query point (%g, %g) is "
+			"outside this process's crop box [%g, %g] x [%g, %g] "
+			"(wave_SetSeabedCrop). Only the triangles inside the box (plus "
+			"the %g m margin) are held here, so the answer may be clamped to "
+			"the wrong edge. Widen the box or margin passed by the solver.\n",
+			cfdwm_mpi::rank(), x, y, crop_[0], crop_[1], crop_[2], crop_[3],
+			crop_margin_);
+	}
 	int t = find_triangle(x, y, wgt);
 	outside = (t < 0);
 	if (outside) {
@@ -610,8 +799,13 @@ void Seabed::bounds(double& xmin, double& xmax,
 	double& ymin, double& ymax) const {
 	// the bin index is built over the xy bounding box of the triangles,
 	// so its extent IS the footprint bbox (already shifted)
-	if (!loaded_ || bins_.empty()) {
+	if (!loaded_ || (bins_.empty() && !gb_set_)) {
 		xmin = xmax = ymin = ymax = 0.;
+		return;
+	}
+	if (gb_set_) {
+		// cropped subset on this process: report the FULL mesh footprint
+		xmin = gb_[0]; xmax = gb_[1]; ymin = gb_[2]; ymax = gb_[3];
 		return;
 	}
 	xmin = bx0_;

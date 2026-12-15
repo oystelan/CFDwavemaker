@@ -16,6 +16,13 @@ LIBS += -lm -lgfortran
 BUILD_DIR += ../builds/linux64/
 # -D_GLIBCXX_USE_CXX11_ABI=0
 
+# netCDF reader for the [current data] section (see make_openmp.mk)
+NETCDF_enable ?= 1
+ifeq ($(NETCDF_enable),1)
+CCFLAGS += -DNETCDF_enable=1
+LIBS += -lnetcdf
+endif
+
 
 
 export PATH:=$(VTK_INCL):${PATH}
@@ -26,7 +33,7 @@ TARGETS_STATIC_OMP_ALL:= $(addsuffix _v$(VERSION)_openmp_vtk.a, $(TARGETS))
 
 #TARGETS_STATIC_OMP:= $(addsuffix _openmp.a, $(TARGETS))
 MAINS  := $(addsuffix .o, $(TARGETS) )
-OBJ    := Stokes5.o FentonStream.o Irregular.o Utils.o Wavemaker.o input_reader.o lsgrid_spline.o sigma_fft.o fftw_stubs.o seabed.o SpectralWaveData.o probes.o VTKreader.o $(MAINS)
+OBJ    := Stokes5.o FentonStream.o Irregular.o Utils.o Wavemaker.o input_reader.o lsgrid_spline.o sigma_fft.o fftw_stubs.o seabed.o current.o SpectralWaveData.o probes.o VTKreader.o $(MAINS)
 
 
 .PHONY: all clean 

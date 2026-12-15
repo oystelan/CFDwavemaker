@@ -66,6 +66,21 @@ public:
 	bool loaded() const { return loaded_; }
 	void set_kinematics(bool on) { active_ = loaded_ && on; }
 
+	// Per-process crop box, set BEFORE load(): only the triangles whose
+	// xy bounding box intersects [x0,x1]x[y0,y1] widened by `margin` are
+	// kept on this process. Under MPI rank 0 parses the file once and
+	// sends every rank its own subset instead of broadcasting the whole
+	// mesh (N ranks x the full mesh is what exhausts node memory on a
+	// 2 GB OBJ). Queries must stay inside the crop box; the margin only
+	// completes the vertex normals along its edge, so it should exceed
+	// the largest triangle edge. bounds() and the depth range still
+	// describe the FULL mesh.
+	void set_crop(double x0, double x1, double y0, double y1, double margin);
+	void clear_crop() { crop_set_ = false; }
+	bool cropped() const { return crop_set_ && loaded_; }
+	// triangles in the whole file (before any crop)
+	size_t ntriangles_total() const { return ntri_total_; }
+
 	// Free the mesh once init-time sampling is done (geometry-only mode:
 	// the kinematics never touch the seabed at runtime). Refused while
 	// the kinematics use the surface (active()); any query after release
@@ -129,6 +144,16 @@ private:
 	// orient windings upward, build vertex normals and the bin index
 	bool finalize(const std::string& path);
 	void build_bins();
+	// subset of the current arrays: triangles whose xy bbox intersects
+	// [x0,x1]x[y0,y1], with the referenced vertices (and their normals)
+	// renumbered compactly
+	void crop_arrays(double x0, double x1, double y0, double y1,
+		std::vector<double>& cvx, std::vector<double>& cvy,
+		std::vector<double>& cvz, std::vector<double>& cnx,
+		std::vector<double>& cny, std::vector<double>& cnz,
+		std::vector<int>& ctri) const;
+	// replace the arrays by their crop and rebuild the bin index
+	void apply_crop(double x0, double x1, double y0, double y1);
 
 	// locate the triangle covering (x, y); returns -1 if outside the
 	// footprint. On success wgt holds the barycentric weights.
@@ -161,6 +186,16 @@ private:
 	mutable bool warned_outside_;
 	mutable bool warned_shallow_;
 	mutable long noutside_ = 0;   // out-of-footprint queries served by clamping
+	// per-process crop (see set_crop)
+	bool crop_set_ = false;
+	double crop_[4] = {0., 0., 0., 0.};
+	double crop_margin_ = 0.;
+	mutable bool warned_crop_ = false;
+	// footprint bbox of the FULL mesh (set when a crop is applied, since
+	// the bin index then only spans the subset)
+	bool gb_set_ = false;
+	double gb_[4] = {0., 0., 0., 0.};
+	size_t ntri_total_ = 0;
 	// unique id per successful load(); keys the thread-local locate memo
 	// so a reloaded or reallocated Seabed can never serve stale hits
 	int load_id_ = 0;

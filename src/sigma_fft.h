@@ -10,7 +10,8 @@ class Irregular;
    kinematics on an equal-dk wave-vector lattice.
 
    Supported component grids (waveinput "equal_dk 1" +
-   "vertical_theory smit", swl = 0):
+   "vertical_theory smit"; any swl, the sigma coordinate is referred to
+   the still water level and the lsgrid adds swl to the elevation):
      - 1D: long-crested, propagation along +x, k_n = n*dkx
      - 2D: short-crested lattice (kx, ky) = (i*dkx, j*dky), i > 0,
        j signed (directions folded into the lattice; includes mtheta)
@@ -67,12 +68,24 @@ public:
 	// Bernoulli term included) on the same [layer][npts] layout -- the
 	// FFT-field form of Irregular::dp_smit(). Costs ~1/3 more transforms
 	// per layer, so it is computed only when requested.
+	// us/vs/ws_out (optional, all three or none) and ps_out (optional,
+	// needs p_out): the derivatives of u, v, w, p with respect to the
+	// layer coordinate s at fixed (x, y), same layout. They are analytic:
+	// every first-order field differentiates through its vertical factor
+	// (Ch' = k d Sh, Sh' = k d Ch), every bin field through ChB'/ShB', the
+	// product terms by the product rule. About as many transforms again
+	// per layer. The lsgrid turns them into exact Hermite slopes (d/du by
+	// the chain rule through the layer stretching).
 	void fill(Irregular& irr, double t,
 	          std::vector<double>& eta_out,
 	          std::vector<double>& u_out,
 	          std::vector<double>& v_out,
 	          std::vector<double>& w_out,
-	          std::vector<double>* p_out = nullptr);
+	          std::vector<double>* p_out = nullptr,
+	          std::vector<double>* us_out = nullptr,
+	          std::vector<double>* vs_out = nullptr,
+	          std::vector<double>* ws_out = nullptr,
+	          std::vector<double>* ps_out = nullptr);
 
 private:
 	struct PairT {
@@ -91,6 +104,9 @@ private:
 	std::vector<double> svals_;
 	// per-layer vertical factors: [layer][component] and [layer][bin grid]
 	std::vector<std::vector<double>> Ch1, Sh1, ChB, ShB;
+	// |k_bin| * depth per FFT index (0 outside the second-order bins), the
+	// factor in d/ds of the bin profiles
+	std::vector<double> kdB;
 
 	int npts() const { return nfftx * nffty; }
 	int bin_index(int jx, int jy) const;  // signed bins -> FFT index

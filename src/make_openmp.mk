@@ -12,6 +12,16 @@ CCFLAGS := -O3 -fPIC -pthread -std=c++11 -fopenmp -DSWD_enable=1 -I$(SWD_INCL) -
 LDFLAGS := -L./ -L../swd/lib
 LIBS += -lm -lgfortran
 
+# netCDF reader for the [current data] section (NorKyst800 files). Default
+# on; needs libnetcdf (hint: nc-config --cflags --libs). With
+# NETCDF_enable=0 the section is still parsed but refused at initialization.
+# Clients linking the STATIC library must add -lnetcdf themselves.
+NETCDF_enable ?= 1
+ifeq ($(NETCDF_enable),1)
+CCFLAGS += -DNETCDF_enable=1
+LIBS += -lnetcdf
+endif
+
 
 #export PATH:=$(VTK_INCL):${PATH}
 
@@ -21,7 +31,7 @@ TARGETS_SHARED_SWD:= $(addsuffix _v$(VERSION)_openmp.so, $(TARGETS))
 TARGETS_STATIC_SWD:= $(addsuffix _v$(VERSION)_openmp.a, $(TARGETS))
 
 MAINS  := $(addsuffix .o, $(TARGETS) )
-OBJ	   := $(MAINS) Stokes5.o FentonStream.o Irregular.o Utils.o Wavemaker.o SpectralWaveData.o probes.o input_reader.o lsgrid_spline.o sigma_fft.o fftw_stubs.o seabed.o
+OBJ	   := $(MAINS) Stokes5.o FentonStream.o Irregular.o Utils.o Wavemaker.o SpectralWaveData.o probes.o input_reader.o lsgrid_spline.o sigma_fft.o fftw_stubs.o seabed.o current.o
 
 
 .PHONY: clean all

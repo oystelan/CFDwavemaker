@@ -27,6 +27,7 @@ public:
 	std::string ts_path, ts_filename;
 	int ts_nprobes;
 	double dt, t0, update_time;
+	double swl = 0.;   // still water level: the elevation datum, never ramped
 	std::vector<probe> coords;
 
 	Probes() {

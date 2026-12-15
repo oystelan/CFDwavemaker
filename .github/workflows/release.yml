@@ -32,7 +32,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ gfortran libfftw3-dev libopenmpi-dev openmpi-bin
+          sudo apt-get install -y g++ gfortran libopenmpi-dev openmpi-bin libnetcdf-dev
 
       - name: Build libCFDwavemaker_openmp (OpenMP + SWD)
         working-directory: ./src

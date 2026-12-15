@@ -47,6 +47,7 @@
 #include "sigma_fft.h"
 #include "mpi_utils.h"
 #include "probes.h"
+#include "current.h"
 
 // for now, spectralwavedata is only supported in linux build
 
@@ -96,6 +97,9 @@ Ramp ramp;
 // probes class
 Probes probes;
 
+// Slowly varying current + level from a netCDF file ([current data])
+Current current;
+
 // SWD class;
 #if defined(SWD_enable)
 SpectralWaveData *swd;
@@ -130,20 +134,207 @@ double wave_water_depth() {
 
 /*
 ----------------------------------------------------------------------
+Slowly varying current and level ([current data], see current.h)
+----------------------------------------------------------------------
+*/
+
+// Below-mudline guard shared by the wave kinematics, the pressures and the
+// current: a query below the bed is held at the bed value. The bed sits at
+// swl - depth in the solver frame (the still water level 'swl' of
+// [general input data] is the datum of every theory, v3.8.4); with variable
+// bathymetry ([seabed]) the check is against the LOCAL bed level h(x, y).
+static double bed_clamp_z(double xpt, double ypt, double zpt)
+{
+	if (irregular.seabed.active())
+		return std::max(inputdata.swl - irregular.seabed.depth(xpt, ypt), zpt);
+	return std::max(inputdata.swl - inputdata.depth, zpt);
+}
+
+// Ramped surface elevation in the solver frame: the still water level is a
+// fixed datum and is never ramped, only the wave part is (v3.8.4; before,
+// the ramp scaled swl as well and the zero-wave short-circuit returned 0
+// instead of swl). eta_abs is the elevation INCLUDING swl.
+static inline double ramped_elev(double r, double eta_abs)
+{
+	return inputdata.swl + r * (eta_abs - inputdata.swl);
+}
+
+#if defined(SWD_enable)
+// SWD pressures from the primitives. The swd object lives in its own frame
+// (z = 0 at the calm surface), so the query is shifted by swl.
+//   p_nh  = -rho (phi_t [+ |u|^2/2] + g eta_swd)   non-hydrostatic
+//   p_dyn = p_nh + rho g eta_swd                   dynamic (datum at swl)
+// The kinetic term follows nhpres_include_kinetic. Returns false above the
+// instantaneous surface (both pressures then 0).
+static bool swd_pressures(double xpt, double ypt, double zpt, double tpt,
+                          double& p_nh, double& p_dyn)
+{
+	bool below = true;
+	p_nh = 0.0; p_dyn = 0.0;
+#pragma omp critical(swd_section)
+	{
+		try {
+			swd->UpdateTime(tpt);
+		}
+		catch (SwdInputValueException& e) {
+			std::cout << typeid(e).name() << std::endl << e.what() << std::endl;
+			exit(EXIT_FAILURE);
+		}
+		const double eta_swd = swd->Elev(xpt, ypt);
+		const double z_swd = zpt - inputdata.swl;
+		if (z_swd > eta_swd) {
+			below = false;
+		} else {
+			const double phi_t = swd->DdtPhi(xpt, ypt, z_swd);
+			double kinetic = 0.0;
+			if (inputdata.nhpres_include_kinetic) {
+				vector_swd U = swd->GradPhi(xpt, ypt, z_swd);
+				kinetic = 0.5 * (U.x * U.x + U.y * U.y + U.z * U.z);
+			}
+			p_nh = -inputdata.rho * (phi_t + kinetic + inputdata.gravity * eta_swd);
+			p_dyn = p_nh + inputdata.rho * inputdata.gravity * eta_swd;
+		}
+	}
+	return below;
+}
+#endif
+
+// The uniform current of the Doppler-shifted irregular theory ('current'
+// under [wave input irregular]). The wave kinematics are evaluated in the
+// frame moving with U, so U itself is added here, ramped with the CURRENT
+// ramp of [ramps] (v3.8.2; the wave ramp used to apply). With 'dispersion
+// mean' under [current data] the Doppler current is the boundary mean of
+// the ocean-model field, which is already added in full through
+// current.uv(): nothing is added twice.
+static bool uniform_current_active()
+{
+	return (inputdata.wavetype == 1 || inputdata.wavetype == 5)
+		&& irregular.current_explicit && irregular.has_current();
+}
+
+int wave_CurrentActive(void)
+{
+	return (current.active() || uniform_current_active()) ? 1 : 0;
+}
+
+double wave_CurrentU(double xpt, double ypt, double zpt, double tpt)
+{
+	double u = 0., v = 0.;
+	if (current.active())
+		current.uv(xpt, ypt, bed_clamp_z(xpt, ypt, zpt) - inputdata.swl, tpt, u, v);
+	if (uniform_current_active())
+		u += ramp.ramp_current(tpt) * irregular.Ux;
+	return u;
+}
+
+double wave_CurrentV(double xpt, double ypt, double zpt, double tpt)
+{
+	double u = 0., v = 0.;
+	if (current.active())
+		current.uv(xpt, ypt, bed_clamp_z(xpt, ypt, zpt) - inputdata.swl, tpt, u, v);
+	if (uniform_current_active())
+		v += ramp.ramp_current(tpt) * irregular.Uy;
+	return v;
+}
+
+double wave_CurrentElev(double xpt, double ypt, double tpt)
+{
+	return current.active() ? current.elev(xpt, ypt, tpt) : 0.;
+}
+
+int wave_CurrentMean(double tpt, double* U, double* V)
+{
+	double u = 0., v = 0.;
+	int ok = current.mean(tpt, u, v) ? 1 : 0;
+	if (uniform_current_active()) {
+		const double r = ramp.ramp_current(tpt);
+		u += r * irregular.Ux;
+		v += r * irregular.Uy;
+		ok = 1;
+	}
+	if (U) *U = u;
+	if (V) *V = v;
+	return ok;
+}
+
+int wave_DopplerCurrent(double tpt, double* U, double* V)
+{
+	double u = 0., v = 0.;
+	const bool on = (inputdata.wavetype == 1 || inputdata.wavetype == 5)
+		&& irregular.has_current();
+	if (on) irregular.doppler_current(tpt, u, v);
+	if (U) *U = u;
+	if (V) *V = v;
+	return on ? 1 : 0;
+}
+
+double wave_CurrentRamp(double tpt)
+{
+	return ramp.ramp_current(tpt);
+}
+
+/*
+----------------------------------------------------------------------
 Wave kinematics functions
 ----------------------------------------------------------------------
 */
 
+// Combined kinematics: with a [current data] section active the public
+// wave_VeloX/wave_VeloY/wave_SurfElev return wave PLUS current PLUS level,
+// for every wave type path (lsgrid-served types included). The addition
+// happens here at the API level, never inside the lsgrid fill, so the
+// stored wave field stays pure. wave_VeloZ/wave_nhPres/wave_DynPres are
+// unchanged.
+static double wave_VeloX_waves(double xpt, double ypt, double zpt, double tpt);
+static double wave_VeloY_waves(double xpt, double ypt, double zpt, double tpt);
+static double wave_SurfElev_waves(double xpt, double ypt, double tpt);
+
 double wave_VeloX(double xpt, double ypt, double zpt, double tpt)
 {
+	double u = wave_VeloX_waves(xpt, ypt, zpt, tpt);
+	if (wave_CurrentActive())
+		u += wave_CurrentU(xpt, ypt, zpt, tpt);
+	return u;
+}
 
-	// Quickfix 07022018 To avoid issues with values below mudline
-	// below-mudline guard: with variable bathymetry ([seabed]) the
-	// check is against the LOCAL bed level h(x, y)
-	if (irregular.seabed.active())
-		zpt = std::max(inputdata.swl - irregular.seabed.depth(xpt, ypt), zpt);
-	else
-		zpt = std::max(-inputdata.depth, zpt);
+double wave_VeloY(double xpt, double ypt, double zpt, double tpt)
+{
+	double v = wave_VeloY_waves(xpt, ypt, zpt, tpt);
+	if (wave_CurrentActive())
+		v += wave_CurrentV(xpt, ypt, zpt, tpt);
+	return v;
+}
+
+double wave_SurfElev(double xpt, double ypt, double tpt)
+{
+	double eta = wave_SurfElev_waves(xpt, ypt, tpt);
+	if (current.active())
+		eta += wave_CurrentElev(xpt, ypt, tpt);
+	return eta;
+}
+
+// Wave-only parts, exported for callers composing waves and current
+// themselves (the multilayer GABC with per-side wave/current flags).
+double wave_WaveVeloX(double xpt, double ypt, double zpt, double tpt)
+{
+	return wave_VeloX_waves(xpt, ypt, zpt, tpt);
+}
+
+double wave_WaveVeloY(double xpt, double ypt, double zpt, double tpt)
+{
+	return wave_VeloY_waves(xpt, ypt, zpt, tpt);
+}
+
+double wave_WaveSurfElev(double xpt, double ypt, double tpt)
+{
+	return wave_SurfElev_waves(xpt, ypt, tpt);
+}
+
+static double wave_VeloX_waves(double xpt, double ypt, double zpt, double tpt)
+{
+	if (ramp.wave_is_zero(tpt)) return 0.;   // before the wave ramp start / after its end: exactly zero
+
+	zpt = bed_clamp_z(xpt, ypt, zpt);
 
 	switch (inputdata.wavetype) {
 		// irregular waves
@@ -185,8 +376,9 @@ double wave_VeloX(double xpt, double ypt, double zpt, double tpt)
 				std::cout << typeid(e).name() << std::endl << e.what() << std::endl;
 				exit(EXIT_FAILURE);
 			}
+			// SWD frame: z = 0 at the calm surface, clamped at eta
 			double eta_val = swd->Elev(xpt, ypt);
-			vector_swd U = swd->GradPhi(xpt, ypt, std::min(zpt,eta_val));
+			vector_swd U = swd->GradPhi(xpt, ypt, std::min(zpt - inputdata.swl, eta_val));
 			ux = U.x;
 		}
 		return ramp.ramp(tpt, xpt, ypt) * ux;
@@ -222,7 +414,12 @@ double wave_VeloX(double xpt, double ypt, double zpt, double tpt)
 double* wave_Kinematics(double xpt, double ypt, double zpt, double tpt) {
 	
 	double* temp;
-	
+	if (ramp.wave_is_zero(tpt)) {   // exactly zero before the wave ramp start
+		double* z = new double[4]();
+		z[0] = inputdata.swl;        // the surface rests at the still water level
+		return z;
+	}
+
 	switch (inputdata.wavetype) {
 	// VTKinput
 	case 34: // swd + lsgrid: served from the same spline grid
@@ -231,7 +428,7 @@ double* wave_Kinematics(double xpt, double ypt, double zpt, double tpt) {
 		std::vector<double> v;
 		double* res = new double[4];
 		v = sgrids.get_kinematics_at_point(tpt, xpt, ypt, zpt, inputdata.depth);
-		res[0] = v[0]*ramp.ramp(tpt, xpt, ypt);
+		res[0] = ramped_elev(ramp.ramp(tpt, xpt, ypt), v[0]);
 		res[1] = v[1]*ramp.ramp(tpt, xpt, ypt);
 		res[2] = v[2]*ramp.ramp(tpt, xpt, ypt);
 		res[3] = v[3]*ramp.ramp(tpt, xpt, ypt);
@@ -266,15 +463,10 @@ double* wave_Kinematics(double xpt, double ypt, double zpt, double tpt) {
 }
 
 
-double wave_VeloY(double xpt, double ypt, double zpt, double tpt)
+static double wave_VeloY_waves(double xpt, double ypt, double zpt, double tpt)
 {
-	// Quickfix 07022018 To avoid issues with values below mudline
-	// below-mudline guard: with variable bathymetry ([seabed]) the
-	// check is against the LOCAL bed level h(x, y)
-	if (irregular.seabed.active())
-		zpt = std::max(inputdata.swl - irregular.seabed.depth(xpt, ypt), zpt);
-	else
-		zpt = std::max(-inputdata.depth, zpt);
+	if (ramp.wave_is_zero(tpt)) return 0.;   // before the wave ramp start / after its end: exactly zero
+	zpt = bed_clamp_z(xpt, ypt, zpt);
 
 	switch (inputdata.wavetype) {
 		// irregular waves
@@ -308,7 +500,7 @@ double wave_VeloY(double xpt, double ypt, double zpt, double tpt)
 				exit(EXIT_FAILURE);
 			}
 			double eta_val = swd->Elev(xpt, ypt);
-			vector_swd U = swd->GradPhi(xpt, ypt, std::min(zpt,eta_val));
+			vector_swd U = swd->GradPhi(xpt, ypt, std::min(zpt - inputdata.swl, eta_val));
 			uy = U.y;
 		}
 		return ramp.ramp(tpt, xpt, ypt) * uy;
@@ -338,13 +530,8 @@ double wave_VeloY(double xpt, double ypt, double zpt, double tpt)
 
 double wave_VeloZ(double xpt, double ypt, double zpt, double tpt)
 {
-	// Quickfix 07022018 To avoid issues with values below mudline
-	// below-mudline guard: with variable bathymetry ([seabed]) the
-	// check is against the LOCAL bed level h(x, y)
-	if (irregular.seabed.active())
-		zpt = std::max(inputdata.swl - irregular.seabed.depth(xpt, ypt), zpt);
-	else
-		zpt = std::max(-inputdata.depth, zpt);
+	if (ramp.wave_is_zero(tpt)) return 0.;   // before the wave ramp start / after its end: exactly zero
+	zpt = bed_clamp_z(xpt, ypt, zpt);
 
 	switch (inputdata.wavetype) {
 		// irregular waves
@@ -377,7 +564,7 @@ double wave_VeloZ(double xpt, double ypt, double zpt, double tpt)
 				exit(EXIT_FAILURE);
 			}
 			double eta_val = swd->Elev(xpt, ypt);
-			vector_swd U = swd->GradPhi(xpt, ypt, std::min(zpt,eta_val));
+			vector_swd U = swd->GradPhi(xpt, ypt, std::min(zpt - inputdata.swl, eta_val));
 			uz = U.z;
 		}
 		return ramp.ramp(tpt, xpt, ypt) * uz;
@@ -405,16 +592,16 @@ double wave_VeloZ(double xpt, double ypt, double zpt, double tpt)
 	}
 }
 
-// todo: not fully functional for all wavetypes, but not really used either....
+// Dynamic pressure: p_dyn = p_total + rho*g*(z - swl), the total pressure
+// with the hydrostatic part removed from the still water datum. For the
+// irregular theories this is -rho*dphi/dt (plus the second-order terms);
+// for every other wave type it is p_nh + rho*g*(eta - swl), with p_nh the
+// non-hydrostatic pressure the type provides (v3.8.4; before, every type
+// but the irregular ones returned 0 here, GitHub issue #6).
 double wave_DynPres(double xpt, double ypt, double zpt, double tpt)
 {
-	// Quickfix 07022018 To avoid issues with values below mudline
-	// below-mudline guard: with variable bathymetry ([seabed]) the
-	// check is against the LOCAL bed level h(x, y)
-	if (irregular.seabed.active())
-		zpt = std::max(inputdata.swl - irregular.seabed.depth(xpt, ypt), zpt);
-	else
-		zpt = std::max(-inputdata.depth, zpt);
+	if (ramp.wave_is_zero(tpt)) return 0.;   // before the wave ramp start / after its end: exactly zero
+	zpt = bed_clamp_z(xpt, ypt, zpt);
 
 	switch (inputdata.wavetype) {
 		// irregular waves
@@ -431,33 +618,78 @@ double wave_DynPres(double xpt, double ypt, double zpt, double tpt)
 		}
 		return ramp.ramp(tpt, xpt, ypt) * irregular.dp(tpt, xpt, ypt, zpt);
 	}
+	// Regular waves (Stokes 5th / Fenton stream function): the steady
+	// Bernoulli non-hydrostatic pressure plus the hydrostatic head of the
+	// surface above the still water level.
+	case 21:
+	{
+		double p_nh, eta_abs, rho_g;
+		if (inputdata.regular_theory == 1) {
+			p_nh = fenton.dp(tpt, xpt, ypt, zpt);
+			eta_abs = fenton.eta(tpt, xpt, ypt);
+			rho_g = fenton.rho * fenton.gravity;
+		} else {
+			p_nh = stokes5.dp(tpt, xpt, ypt, zpt);
+			eta_abs = stokes5.eta(tpt, xpt, ypt);
+			rho_g = stokes5.rho * stokes5.gravity;
+		}
+		return ramp.ramp(tpt, xpt, ypt) * (p_nh + rho_g * (eta_abs - inputdata.swl));
+	}
+	// VTK multilayer: the stored non-hydrostatic field plus the hydrostatic
+	// head of the surface above swl (the file frame is the solver frame).
+	case 41:
+	{
+#if defined(VTK_enable)
+		if (!vtkreader.CheckTime(tpt - inputdata.tofmax)) {
+#pragma omp single
+			vtkreader.update(tpt - inputdata.tofmax);
+		}
+		const double p_nh = vtkreader.phi(tpt - inputdata.tofmax, xpt - inputdata.x_pos, ypt - inputdata.y_pos, zpt);
+		const double eta_abs = vtkreader.eta(tpt - inputdata.tofmax, xpt - inputdata.x_pos, ypt - inputdata.y_pos);
+		return ramp.ramp(tpt, xpt, ypt) * (p_nh + inputdata.rho * inputdata.gravity * (eta_abs - inputdata.swl));
+#else
+		cfdwm_mpi::err() << "Use of vtk library specified in the waveinput.dat file. Please recompile CFDwavemaker with VTK_enable=1." << std::endl;
+		return 0.0;
+#endif
+	}
+	// SWD (direct, and swd + lsgrid whose grid stores no pressure field):
+	// from the primitives, see swd_pressures()
+	case 34:
+	case 31:
+	{
+#if defined(SWD_enable)
+		double p_nh, p_dyn;
+		if (!swd_pressures(xpt, ypt, zpt, tpt, p_nh, p_dyn)) return 0.0;
+		return ramp.ramp(tpt, xpt, ypt) * p_dyn;
+#else
+		cfdwm_mpi::err() << "Use of swd library specified in the waveinput.dat file. Please recompile CFDwavemaker with SWD_enable=1." << std::endl;
+		return 0.0;
+#endif
+	}
 
 	default:
 		return 0.0;
 	}
 }
 
-// Nonhydrostatic pressure: p_nh = p_total - rho*g*(eta - z)
+// Nonhydrostatic pressure: p_nh = p_total - rho*g*(eta - z) = p_dyn - rho*g*(eta - swl)
 double wave_nhPres(double xpt, double ypt, double zpt, double tpt)
 {
-	// Clamp to seabed
-	// below-mudline guard: with variable bathymetry ([seabed]) the
-	// check is against the LOCAL bed level h(x, y)
-	if (irregular.seabed.active())
-		zpt = std::max(inputdata.swl - irregular.seabed.depth(xpt, ypt), zpt);
-	else
-		zpt = std::max(-inputdata.depth, zpt);
+	if (ramp.wave_is_zero(tpt)) return 0.;   // before the wave ramp start / after its end: exactly zero
+	zpt = bed_clamp_z(xpt, ypt, zpt);
 
 	switch (inputdata.wavetype) {
 	// irregular waves
-	// p_nh = dp - rho*g*eta, where dp = -rho*d(phi)/dt is what irregular.dp() returns.
+	// p_nh = dp - rho*g*(eta - swl), where dp = -rho*d(phi)/dt is what
+	// irregular.dp() returns and irregular.eta() INCLUDES swl (v3.8.4; the
+	// swl was not subtracted before, a constant offset -rho*g*swl).
 	// Equivalent to case 31's -rho*(dphi/dt + g*eta) (same sign convention).
 	// Note: at second order, irregular.dp() includes kinetic energy contributions
 	// (via dp2). The nhpres_include_kinetic flag currently only affects case 31.
 	case 1:
 	{
 		double dp_raw = irregular.dp(tpt, xpt, ypt, zpt);
-		double eta_raw = irregular.eta(tpt, xpt, ypt);
+		double eta_raw = irregular.eta(tpt, xpt, ypt) - inputdata.swl;
 		return ramp.ramp(tpt, xpt, ypt) * (dp_raw - irregular.rho * irregular.g * eta_raw);
 	}
 	// irregular + lsgrid (wavetype 5). With store_pressure (the default
@@ -478,11 +710,11 @@ double wave_nhPres(double xpt, double ypt, double zpt, double tpt)
 			std::vector<double> v = sgrids.get_kinematics_at_point(
 				tpt, xpt, ypt, zpt, inputdata.depth, true);
 			// v[0] is the interpolated elevation INCLUDING swl -- the same
-			// convention as eta_raw in case 1 above
+			// convention as irregular.eta() in case 1 above
 			return ramp.ramp(tpt, xpt, ypt)
-				* (v[4] - irregular.rho * irregular.g * v[0]);
+				* (v[4] - irregular.rho * irregular.g * (v[0] - inputdata.swl));
 		}
-		double eta1_raw = irregular.eta1(tpt, xpt, ypt);
+		double eta1_raw = irregular.eta1(tpt, xpt, ypt);   // first order, no swl
 		double dp1_raw = (irregular.vertical_theory == 1)
 			? irregular.dp1_smit(tpt, xpt, ypt, zpt)
 			: irregular.dp1(tpt, xpt, ypt, std::min(0., zpt - inputdata.swl));
@@ -517,31 +749,8 @@ double wave_nhPres(double xpt, double ypt, double zpt, double tpt)
 	case 31:
 	{
 #if defined(SWD_enable)
-		double p_nh = 0.0;
-		bool above_surface = false;
-#pragma omp critical(swd_section)
-		{
-			try {
-				swd->UpdateTime(tpt);
-			}
-			catch (SwdInputValueException& e) {
-				std::cout << typeid(e).name() << std::endl << e.what() << std::endl;
-				exit(EXIT_FAILURE);
-			}
-			double eta_val = swd->Elev(xpt, ypt);
-			if (zpt > eta_val) {
-				above_surface = true;
-			} else {
-				double phi_t = swd->DdtPhi(xpt, ypt, zpt);
-				double kinetic = 0.0;
-				if (inputdata.nhpres_include_kinetic) {
-					vector_swd U = swd->GradPhi(xpt, ypt, zpt);
-					kinetic = 0.5 * (U.x * U.x + U.y * U.y + U.z * U.z);
-				}
-				p_nh = -inputdata.rho * (phi_t + kinetic + inputdata.gravity * eta_val);
-			}
-		}
-		if (above_surface) return 0.0;
+		double p_nh, p_dyn;
+		if (!swd_pressures(xpt, ypt, zpt, tpt, p_nh, p_dyn)) return 0.0;
 		return ramp.ramp(tpt, xpt, ypt) * p_nh;
 #else
 		cfdwm_mpi::err() << "Use of swd library specified in the waveinput.dat file. Please recompile CFDwavemaker with SWD_enable=1." << std::endl;
@@ -553,34 +762,39 @@ double wave_nhPres(double xpt, double ypt, double zpt, double tpt)
 }
 
 //
-double wave_SurfElev(double xpt, double ypt, double tpt)
+// Surface elevation in the solver frame: swl plus the ramped wave part.
+// Every theory returns its elevation with swl included (the irregular
+// class, the lsgrid, Stokes 5th and the stream function through their
+// datum z0); the piston record and the swd object are in their own
+// calm-surface frame and are shifted here.
+static double wave_SurfElev_waves(double xpt, double ypt, double tpt)
 {
+	if (ramp.wave_is_zero(tpt)) return inputdata.swl;   // before the wave ramp start / after its end: still water
 	switch (inputdata.wavetype) {
 		// Linear wave theory, expenential profile used above free surface
 	case 1:
 	{
 		update_probes(tpt);
-		return ramp.ramp(tpt, xpt, ypt) * irregular.eta(tpt, xpt, ypt);
+		return ramped_elev(ramp.ramp(tpt, xpt, ypt), irregular.eta(tpt, xpt, ypt));
 	}
 	case 34: // swd + lsgrid: served from the same spline grid
 	case 5:
 	{
 		std::vector<double> v;
 		v = sgrids.get_kinematics_at_point(tpt, xpt, ypt, 0., inputdata.depth);
-		//std::cout << zpt << " u: " << sgrid.u(tpt, xpt, ypt, zpt) << std::endl;
-		return v[0]*ramp.ramp(tpt, xpt, ypt);
+		return ramped_elev(ramp.ramp(tpt, xpt, ypt), v[0]);
 	}
 	case 11:
 	{
 		update_probes(tpt);
-		return ramp.ramp(tpt, xpt, ypt) * wavemaker.wave_elev_piston(tpt);
+		return inputdata.swl + ramp.ramp(tpt, xpt, ypt) * wavemaker.wave_elev_piston(tpt);
 	}
 	case 21:
 	{
 		update_probes(tpt);
 		if (inputdata.regular_theory == 1)
-			return ramp.ramp(tpt, xpt, ypt) * fenton.eta(tpt, xpt, ypt);
-		return ramp.ramp(tpt, xpt, ypt) * stokes5.eta(tpt, xpt, ypt);
+			return ramped_elev(ramp.ramp(tpt, xpt, ypt), fenton.eta(tpt, xpt, ypt));
+		return ramped_elev(ramp.ramp(tpt, xpt, ypt), stokes5.eta(tpt, xpt, ypt));
 	}
 	case 31:
 	{
@@ -595,9 +809,9 @@ double wave_SurfElev(double xpt, double ypt, double tpt)
 				std::cout << typeid(e).name() << std::endl << e.what() << std::endl;
 				exit(EXIT_FAILURE);
 			}
-			eta_val = swd->Elev(xpt, ypt);
+			eta_val = swd->Elev(xpt, ypt);   // SWD frame (z = 0 at the calm surface)
 		}
-		return ramp.ramp(tpt, xpt, ypt) * eta_val;
+		return inputdata.swl + ramp.ramp(tpt, xpt, ypt) * eta_val;
 #else
 		cfdwm_mpi::err() << "Use of swd library specified in the waveinput.dat file. Please recompile CFDwavemaker with SWD_enable=1." << std::endl;
 		exit(-1);
@@ -612,7 +826,8 @@ double wave_SurfElev(double xpt, double ypt, double tpt)
 			vtkreader.update(tpt - inputdata.tofmax);
 		}
 		//std::cout << zpt << " u: " << sgrid.u(tpt, xpt, ypt, zpt) << std::endl;
-		return ramp.ramp(tpt, xpt, ypt) * vtkreader.eta(tpt - inputdata.tofmax, xpt - inputdata.x_pos, ypt - inputdata.y_pos);
+		// the VTK file frame is the solver frame (its eta includes swl)
+		return ramped_elev(ramp.ramp(tpt, xpt, ypt), vtkreader.eta(tpt - inputdata.tofmax, xpt - inputdata.x_pos, ypt - inputdata.y_pos));
 #else
 		cfdwm_mpi::err() << "Use of vtk library specified in the waveinput.dat file. Please recompile CFDwavemaker with VTK_enable=1." << std::endl;
 #endif
@@ -647,7 +862,7 @@ double wave_Seabed(double xpt, double ypt)
 		// (min-depth clamped, i.e. what the kinematics would see)
 		if (irregular.seabed.loaded())
 			return inputdata.swl - irregular.seabed.depth(xpt, ypt);
-		return -inputdata.depth;;
+		return inputdata.swl - inputdata.depth;
 	}
 }
 
@@ -659,7 +874,7 @@ double wave_SeabedRaw(double xpt, double ypt)
 	// the wave kinematics themselves always use the clamped depth.
 	if (irregular.seabed.loaded())
 		return inputdata.swl - irregular.seabed.depth_raw(xpt, ypt);
-	return -inputdata.depth;
+	return inputdata.swl - inputdata.depth;
 }
 
 void wave_SeabedRelease(void)
@@ -696,6 +911,23 @@ int wave_SetLsgridBounds(double xmin, double xmax, double ymin, double ymax)
 	inputdata.lsgrid_domain_set[2] = ymin;
 	inputdata.lsgrid_domain_set[3] = ymax;
 	inputdata.lsgrid_domain_override = true;
+	return 1;
+}
+
+int wave_SetSeabedCrop(double xmin, double xmax, double ymin, double ymax)
+{
+	// The region this process queries the [seabed] surface in. Lets a
+	// large mesh be distributed per MPI rank instead of replicated.
+	if (CFDwavemaker_is_initialized()) {
+		cfdwm_mpi::err() << "wave_SetSeabedCrop(): ignored, must be called "
+			"BEFORE wave_Initialize()." << std::endl;
+		return 0;
+	}
+	inputdata.seabed_crop_set[0] = xmin;
+	inputdata.seabed_crop_set[1] = xmax;
+	inputdata.seabed_crop_set[2] = ymin;
+	inputdata.seabed_crop_set[3] = ymax;
+	inputdata.seabed_crop_override = true;
 	return 1;
 }
 
@@ -970,7 +1202,7 @@ double wave_OptimalLayerRatio(int nlayers)
 double wave_VFrac(double xpt, double ypt, double zpt, double tpt, double delta_cell)
 
 	// Function which calculates volume fraction
-	// assumes still water level z = 0
+	// (wave_SurfElev is in the solver frame, swl included)
 {
 	double wwelev = wave_SurfElev(xpt,ypt,tpt);
 
@@ -1064,6 +1296,7 @@ int wave_Initialize()
 	if (cfdwm_read_input() != 0) {
 		return -1;
 	}
+	probes.swl = inputdata.swl;
 	CFDwmInit = true;
 	return 0;
 }
@@ -1219,6 +1452,12 @@ void wave_set_mpi_comm(int fortran_comm) {
 void wave_force_update(double tpt) {
 	switch (inputdata.wavetype) {
 	case 5: {
+		// Wave ramp zero until a start time (v3.8.2): the slices before it
+		// would only be multiplied by zero, so the window is not advanced
+		// until the start is one grid step away, and then jumped there.
+		// The point queries return 0 meanwhile (wave_is_zero short-circuit).
+		if (tpt < ramp.wave_start() - sgrids.dt) break;
+		if (tpt > sgrids.t0 + 3. * sgrids.dt) sgrids.jump_to(irregular, tpt);
 		// while (not if): catch up if tpt has advanced more than one grid dt
 		// since the last update (each update() advances the grid one dt).
 		while (sgrids.CheckTime(tpt)) {
@@ -1244,6 +1483,10 @@ void wave_force_update(double tpt) {
 	}
 #endif
 	}
+	// [current data]: the serial place where the two bracketing time slices
+	// are (re)loaded, so the per-point current queries stay read-only
+	if (current.active())
+		current.update(tpt);
 }
 
 

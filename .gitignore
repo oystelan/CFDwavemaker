@@ -359,3 +359,5 @@ papers/
 # compiled PDFs (incl. the manual) are distributed as GitHub Release assets,
 # not tracked in the repo
 *.pdf
+# ...except the vector logo, which is a source asset the manual build includes
+!CFDwavemaker_manual/cfdwavemaker-lockup.pdf

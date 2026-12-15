@@ -28,6 +28,7 @@
 #include <string>
 
 #include "Utils.h"     // Ramp, SwdSpectralProps (SWD_enable)
+#include "current.h"   // CurrentSettings ([current data])
 
 // Version string: normally injected by the makefiles (-DCFDWM_VERSION=...).
 #ifndef CFDWM_VERSION
@@ -118,6 +119,16 @@ public:
 	// constant depth from [general input data] (allows the sigma-FFT path)
 	bool seabed_kinematics = true;
 	bool seabed_read = false;
+	// per-process crop of the surface, set through wave_SetSeabedCrop()
+	// before wave_Initialize() (carried across re-initialization like the
+	// lsgrid overrides); crop_margin is the [seabed] keyword
+	bool   seabed_crop_override = false;
+	double seabed_crop_set[4] = {0., 0., 0., 0.};
+	double seabed_crop_margin = 50.;
+	// [current data]: slowly varying current + level from an ocean-model
+	// netCDF file (NorKyst800 ZDEPTHS layout), added to the kinematics
+	CurrentSettings current_set;
+	bool current_read = false;
 	// Border mode: instead of describing the region NOT to store (the
 	// complement, in absolute metres, which has to be re-derived whenever
 	// the client's grid changes), name the borders that actually need

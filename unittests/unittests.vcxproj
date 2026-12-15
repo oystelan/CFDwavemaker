@@ -37,7 +37,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="irregular_tests.cpp" />
-    <ClCompile Include="lsgrid_tests.cpp" />
     <ClCompile Include="pch.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">Create</PrecompiledHeader>
@@ -105,7 +104,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <AdditionalLibraryDirectories>C:\projects\c++\CFDwavemaker\CFDwavemaker\x64\Release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AssemblyLinkResource>%(AssemblyLinkResource)</AssemblyLinkResource>
-      <AdditionalDependencies>Irregular.obj;lsgrid.obj;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Irregular.obj;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -124,7 +123,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <AssemblyLinkResource>%(AssemblyLinkResource)</AssemblyLinkResource>
-      <AdditionalDependencies>Irregular.obj;lsgrid.obj;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Irregular.obj;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>..\x64\Release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
