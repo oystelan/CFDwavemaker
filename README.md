@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo/cfdwavemaker-lockup-dark.svg">
+    <img src="logo/cfdwavemaker-lockup.svg" alt="CFDwavemaker — wave crest and orbital-kinematics logo" width="420">
+  </picture>
+</p>
+
 # CFDwavemaker
 
 Wave-kinematics library for initialising CFD domains (or feeding CFD boundaries) with
@@ -131,8 +138,228 @@ Worked examples for each theory live in [`examples/python/`](examples/python/).
 
    Every target cleans and rebuilds automatically (the targets use different compiler
    flags), and the libraries land in `builds/linux64/`.
+3. The `[current data]` reader (NorKyst800 netCDF files) is compiled in by default
+   (`NETCDF_enable=1` in `make_openmp.mk` and `make_mpi.mk`) and needs libnetcdf
+   (`nc-config --cflags --libs` shows where it is; `apt install libnetcdf-dev` on
+   Debian/Ubuntu). Build with `make -f make_openmp.mk NETCDF_enable=0` to leave it
+   out; the section is then parsed and refused at initialization. Programs that link
+   the static library must add `-lnetcdf` themselves (the shared library carries the
+   dependency).
 
 ## Version log (highlights only)
+
+### Version 3.8.4
+- **Dynamic pressure for every wave type** (GitHub issue #6). `wave_DynPres`
+  returned 0 for regular waves (Stokes 5th and the stream function), for
+  swd and for vtk input. It now returns the non-hydrostatic pressure of
+  the type plus the hydrostatic head of the surface above the still water
+  level, so that `wave_DynPres` is `p_total + rho g (z - swl)` and
+  `wave_nhPres` is `wave_DynPres - rho g (eta - swl)` for all types.
+- **The still water level is a consistent datum.** `swl` under
+  `[general input data]` shifts every theory: the elevation is `swl` plus
+  the wave part, the kinematics and pressures are evaluated at `z - swl`,
+  the bed sits at `swl - depth` (`wave_Seabed`, the below-mudline clamp).
+  Fixed on the way: the irregular `wave_nhPres` carried a constant offset
+  of `-rho g swl`; the lsgrid placed its layers relative to `swl` while
+  the fill and the queries used the solver frame, so the interpolated
+  kinematics were wrong for `swl != 0`; the sigma-FFT fill refused
+  `swl != 0` and fell back to the pointwise fill; the ramp scaled the
+  still water level together with the wave part, and the zero-wave
+  short-circuit returned 0 instead of `swl`; the direct swd path did not
+  shift at all. Verified by `tests/t013_swl_shift` (every wave type run at
+  `swl = 0` and `swl = 7.3 m`, equal to round-off).
+
+### Version 3.8.3
+- **Analytic vertical slopes on the sigma-FFT path.** `SigmaFFTFill::fill`
+  now returns the derivative of every layer field with respect to the layer
+  coordinate alongside the values (every first-order field differentiates
+  through its vertical factor, every bin field through the bin profile, the
+  product terms by the product rule), and the lsgrid converts them to the
+  Hermite slopes with the chain rule through the layer stretching. Version
+  3.8.2 obtained the same slopes by filling three sigma levels per layer and
+  differencing them, which tripled the transform count of the FFT fill. The
+  new path costs about one extra set of transforms per layer, the node
+  values are unchanged to roundoff, and the interpolation accuracy is the
+  same. Nothing else changes, so every pointwise result is bit-identical to
+  3.8.2.
+
+### Version 3.8.2
+- **Exact vertical slopes in the lsgrid.** The vertical derivative that the
+  cubic Hermite interpolation uses at every layer (`Uds`, `Vds`, `Wds`, `Pds`)
+  is no longer a central difference of the stored layers. It is the analytic
+  vertical derivative of the wave field at the node, stored per time slot
+  like the fields. The theory functions return it in the same pass as the
+  kinematics (`Irregular::uvw1`, `uvw2`, `dp2` and the sloping-seabed
+  variants take an optional `dz` output; every term carries cosh or sinh of
+  k(z+h), whose derivatives are the other one times k, both already in hand),
+  so the pointwise fills need no extra field evaluation. The sigma-FFT fill and the
+  SWD fill, which have no derivative interface, use a tight central difference
+  of the field in the layer coordinate (`u ± 1e-5`, exact to about 1e-6
+  relative; three sigma levels per layer, still milliseconds on the FFT path).
+  Grid differences turn the Hermite reconstruction into the third-order
+  Catmull-Rom scheme; with exact nodal slopes it is fourth order, and it is
+  the scheme that the automatic grading and layer count (`stretch_beta auto`,
+  `nl auto`) have always assumed. On a long-crested Hs 5 m, Tp 10 s sea in
+  300 m depth the vertical interpolation error of `u` against the pointwise
+  field drops from 1.8 % to 0.023 % with 8 layers and from 0.30 % to
+  0.0012 % with 16 layers (`stretch_beta auto`, nodes on the FFT lattice);
+  eight layers now do better than 32 did. The horizontal slopes are still
+  grid differences, so with the default `points_per_wave 6` the x
+  interpolation (about 0.4 %) is now the larger of the two.
+- **One Sharma & Dean truncation for the pointwise API and the lsgrid.** The
+  pointwise second-order velocities (`u2`, `v2`, `w2`, behind `wave_VeloX` and
+  friends without a grid) and the second-order dynamic pressure `dp2` (both
+  paths) are now wrappers around `Irregular::uvw2`. They therefore apply the
+  same interaction rules as the lsgrid nodes have always done: the
+  high-frequency cut-off, the `bandwidth`, and the sum interaction limit
+  k_i + k_m <= kmax on the cross interactions, with every component's own
+  Stokes second harmonic (the diagonal) kept. Before, `u2`/`v2`/`w2` summed
+  every pair without any of the three limits and `dp2` without the kmax
+  limit, so a probe without a grid and a grid node at the same point
+  disagreed by up to 35 % of the rms velocity on a short-crested
+  312-component sea. `eta2` (direct, factored and `boost`) and the `boost`
+  velocities also dropped the diagonal of components with 2 k_i > kmax,
+  which the lsgrid velocities never did; that gate is removed, so the
+  exported surface and all kinematics are one second-order field. This is
+  the rule the sloping-seabed path already used. The smit path is unchanged. The lsgrid pressure fill now takes the second-order pressure
+  from the same pair loop as the velocities instead of calling `dp2`
+  separately, and the old `dp2` recomputed the interaction coefficients per
+  pair and node, so a grid with `store_pressure` on the direct S&D path fills
+  many times faster (a 21 x 21 x 8 short-crested grid in 0.2 s instead of
+  9.5 s).
+- **`sum_interaction_limit auto|off|<k>`** under `[wave input irregular]`:
+  the sum-interaction limit above is now a keyword. `auto` (default) keeps
+  k_i + k_m <= largest k of the set, `off` sums every pair, a number sets
+  the wavenumber. With the one-truncation rule a bichromatic or narrow set
+  needs `off`: its only sum pair lies above the largest k, so the S&D path
+  dropped the second-order field that the smit path keeps, which showed as
+  the Sharma-versus-Smit epsilon-scaling check in `t012` falling from slope
+  3 to 2 (the test now sets `off`). The same limit is applied by the
+  sloping-seabed pair set and the `boost` elevation.
+- **Wave-only kinematics exported** (`wave_WaveVeloX`, `wave_WaveVeloY`,
+  `wave_WaveSurfElev`): the wave part of `wave_VeloX`/`wave_VeloY`/
+  `wave_SurfElev` without the `[current data]` current and level and without
+  the uniform Doppler current, so `wave_VeloX == wave_WaveVeloX +
+  wave_CurrentU` exactly. For callers that compose the two parts themselves;
+  the multilayer GABC uses them to generate the current on every open side
+  but the waves on the sides the `[BOUNDARIES]` section names.
+- **Ramps per part.** `[ramps]` ramps two parts, the waves and the current
+  (the `[current data]` velocity, never its level, and the uniform Doppler
+  current). The plain `time_rampup` / `time_rampdown` apply to both;
+  `time_rampup_wave`, `time_rampdown_wave`, `time_rampup_current` and
+  `time_rampdown_current` override them for one part. A staged start in
+  either order is two keywords (`time_rampup_current 0 20` with
+  `time_rampup_wave 150 180`, or the reverse). The `ramp` keyword under
+  `[current data]` is refused with a message pointing to the new one. The
+  uniform Doppler current used to be ramped with the waves.
+- **Nothing is evaluated while a ramp is zero.** Before the start of the
+  wave ramp (and after a rampdown end) every wave kinematics call returns
+  0 without evaluating, the current likewise before its ramp start, and on
+  the lsgrid path the stored time window is not advanced until the wave
+  start is one grid step away and is then jumped there
+  (`lsGridSpline::jump_to`, re-seeded like the initial fill on the same
+  time lattice) instead of filling every slice in between. The jump is also
+  taken when a host advances more than three grid steps between
+  `wave_force_update` calls.
+- **Time-varying Doppler current.** The Galilean phase term k.U (t - t0)
+  is now k.X(t) with X(t) the integral of the ramped Doppler current from
+  the reference time, so a ramped or slowly varying current enters the
+  phase advance at every time while the wavenumber lattice stays fixed at
+  the unramped reference-time value (U at t0 fixes k for an
+  absolute-frequency input). Constant unramped U reproduces the old term
+  exactly. `wave_DopplerCurrent(t, &U, &V)` reports the current in use and
+  `wave_CurrentRamp(t)` the current ramp factor.
+- **`dispersion mean` uses the boundary mean.** The Doppler current of a
+  `[current data]` field is the surface current averaged along the sides of
+  the lsgrid box the grid serves (`border_left` etc., all four when none is
+  named), i.e. where the waves enter, instead of the area mean; it is
+  tabulated over the file coverage and ramped by the current ramp, so a
+  tidal variation of the mean changes the absolute wave period at a fixed
+  point. The sample lines sit 0.5 % inside the box so that the file
+  footprint itself can be the box.
+- Test `tests/t012_uniform_current/` extended: ramped uniform current
+  (Galilean shift by the closed-form X(t), current ramp separate from the
+  wave ramp), `dispersion mean` unramped and ramped against the integral of
+  `wave_DopplerCurrent`, and the lsgrid window jump (zero before the start,
+  2 slice updates instead of 200, exact collocation after). Test
+  `tests/t011_current_reader/` check 8 now uses `time_rampup_current` and
+  checks the refusal of the old keyword.
+
+### Version 3.8.1
+- **Uniform current with Doppler shift** (`current Ux Uy` under
+  `[wave input irregular]`): a uniform, depth-independent current enters the
+  second-order irregular theory as a Galilean transformation. The field is
+  evaluated at x minus U (t minus t0), i.e. every component phase carries the
+  Doppler shift omega = sigma + k.U with the intrinsic sigma from the unchanged
+  dispersion relation, all amplitude factors and interaction coefficients keep
+  their intrinsic arguments, and U is added to `wave_VeloX/Y` (ramped like the
+  waves). The wavenumber lattice is untouched, so the sigma-FFT fill carries
+  over with only the temporal phasor changed; the direct path, the pointwise
+  lsgrid fill and the FFT fill are all covered. `current_omega absolute`
+  (default) reads the OMEGA column as the fixed-observer frequency and solves
+  the Doppler-shifted dispersion relation per component (wave blocking is
+  refused); `intrinsic` keeps the still-water solve. Refused together with
+  `[seabed]` kinematics.
+- `dispersion mean` under `[current data]` is now applied: the components are
+  Doppler shifted with the footprint-mean surface current at the reference
+  time while the full ocean-model current is still superposed.
+  `wave_CurrentActive/U/V/Mean` report the uniform current too.
+- Test `tests/t012_uniform_current/`: Galilean invariance to round-off in both
+  vertical theories, absolute-frequency dispersion, blocking refused, FFT fill
+  against direct Smit evaluation at the lattice nodes (1D and 2D) with a
+  current, epsilon-scaling slope 3 unchanged, API report.
+- **`[seabed]` with every wave type.** The surface used to be refused for
+  anything but irregular waves and wave type `none`, and was only loaded in
+  those two branches. It is now loaded once for all wave types as geometry
+  (served through `wave_Seabed*`/`wave_LocalDepth`, local depth for
+  `[current data]`). Only the irregular kinematics can use it for the wave
+  field: with `regular`, `piston`, `swd` or `vtk` a `kinematics 1` request is
+  switched off with a warning and the kinematics assume the constant `depth`,
+  taken from the seabed at the wave reference point when no `depth` is given.
+- **Zero-length or reversed ramps are refused** at parse time (`[ramps]`,
+  all six keywords). `time_rampup 0 0` used to divide 0 by 0 and return NaN
+  from every kinematic call at t = 0.
+- **MPI build fixed to compile its own objects** (`*.mpi.o`). `make -f
+  make_mpi.mk` after an OpenMP build used to find the OpenMP `.o` files up to
+  date and packed them, compiled without `MPI_enable`, into the "mpi" library.
+  Every rank then ran the library as rank 0 of 1 (full mesh parsed and held on
+  every rank, full log printed per rank). Check with
+  `nm libCFDwavemaker_*_mpi.a | grep -c MPI_Bcast`, which must be non-zero.
+- **Per-process `[seabed]` crop** (`wave_SetSeabedCrop(xmin, xmax, ymin, ymax)`
+  before `wave_Initialize()`, keyword `crop_margin` in `[seabed]`, default
+  50 m): a linked solver declares the region each MPI rank will query, and
+  only the triangles inside it are kept there. Rank 0 parses the file once
+  and sends every rank its own subset instead of broadcasting the whole mesh,
+  which with N ranks times a 27-million-triangle OBJ exhausted node memory.
+  `wave_SeabedBounds()` still reports the full footprint; a query outside the
+  crop box prints a warning naming the box. Geometry-only mode only (ignored
+  with a notice under `kinematics 1`, where the column-distributed lsgrid fill
+  needs the whole mesh on every rank).
+
+### Version 3.8.0
+- **Boundary current and tidal level from NorKyst800** (new `[current data]`
+  section, `src/current.cpp`): a netCDF reader for met.no NorKyst-800m
+  ZDEPTHS subsets (or any CF file with the same layout) adds a slowly varying
+  current and level to the kinematics. `wave_VeloX/Y` and `wave_SurfElev`
+  return wave plus current plus level for every wave type (added at the API
+  level, the lsgrid field stays pure); `wave_VeloZ`, `wave_nhPres`,
+  `wave_DynPres` are unchanged. New API: `wave_CurrentActive`,
+  `wave_CurrentU/V`, `wave_CurrentElev`, `wave_CurrentMean`.
+- Reader rules: lon/lat mapped to UTM (given zone, no proj dependency),
+  meridian convergence applied to the vectors, CF packing and `_FillValue`
+  honoured, land derived from the fill values (NorKyst has no mask), bilinear
+  with renormalised weights over wet neighbours, `horizontal_fill`
+  zero/nearest/extrapolate, `vertical_fill` zero/nearest per column from the
+  deepest valid level, linear in time between the two bracketing slices
+  (swapped in `wave_force_update`, per-point queries read-only and thread
+  safe), `preserve transport`, `ramp` on the velocity only, `level_shift`,
+  `use_level`, s_rho files refused, time coverage checked, startup report.
+- New wave type `none` (kinematics identically zero) for current-only runs.
+- Build flag `NETCDF_enable=1` (default on, `-lnetcdf`) in `make_openmp.mk`
+  and `make_mpi.mk`; without it the section is parsed and refused with
+  "recompile with NETCDF_enable=1". Static-library clients add `-lnetcdf`.
+- Test `tests/t011_current_reader/` (synthetic NorKyst file generator plus
+  checks on a real 4x4 subset); data tooling in `tools/norkyst800/`.
 
 ### Version 3.7.13
 - **Clean re-initialization**: a second `wave_Initialize()` in the same process
